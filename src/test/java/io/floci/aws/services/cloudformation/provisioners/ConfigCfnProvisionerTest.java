@@ -1,16 +1,19 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.configservice.AwsConfigService;
 import io.floci.aws.services.configservice.model.ConfigRule;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.util.HashMap;
 import java.util.List;
@@ -33,7 +36,7 @@ class ConfigCfnProvisionerTest {
 
     private final AwsConfigService config = mock(AwsConfigService.class);
     private final ConfigCfnProvisioner provisioner = new ConfigCfnProvisioner(config);
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
 
     @Test
     void configRuleMapsCustomPolicyAndSetsAwsReferences() {
@@ -121,6 +124,36 @@ class ConfigCfnProvisionerTest {
 
         assertEquals("ValidationError", failure.getErrorCode());
         assertEquals("AWS::Config::ConfigRule requires Source", failure.getMessage());
+        verifyNoInteractions(config);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "{\"Source\":{}}",
+        "{\"Source\":{\"Owner\":\"SOMEONE\"}}",
+        "{\"Source\":{\"Owner\":\"CUSTOM_LAMBDA\",\"SourceDetails\":[{\"MessageType\":\"Daily\"}]}}",
+        "{\"Source\":{\"Owner\":\"AWS\"},\"MaximumExecutionFrequency\":\"Hourly\"}",
+        "{\"Source\":{\"Owner\":\"AWS\"},\"EvaluationModes\":[{\"Mode\":\"BOTH\"}]}"})
+    void configRuleOutsideTheModeledConstraintsFailsBeforeCallingConfig(String props) throws Exception {
+        JsonNode template = mapper.readTree(props);
+
+        AwsException failure = assertThrows(AwsException.class,
+                () -> provisioner.provision(resource(), template, context()));
+
+        assertEquals("ValidationException", failure.getErrorCode());
+        verifyNoInteractions(config);
+    }
+
+    @Test
+    void configRuleViolationUsesTheConfigValidationMessage() {
+        ObjectNode props = mapper.createObjectNode().put("Description", "d".repeat(257));
+        props.set("Source", mapper.createObjectNode().put("Owner", "AWS"));
+
+        AwsException failure = assertThrows(AwsException.class,
+                () -> provisioner.provision(resource(), props, context()));
+
+        assertEquals("Invalid parameter at 'ConfigRule.Description' failed to satisfy constraint: "
+                + "'Member must have length less than or equal to 256'", failure.getMessage());
         verifyNoInteractions(config);
     }
 

@@ -1,14 +1,16 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.apigateway.ApiGatewayService;
 import io.floci.aws.services.apigateway.model.ApiKey;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -34,7 +36,7 @@ public class ApiGatewayApiKeyCfnProvisioner implements CfnResourceProvisioner {
 
     private static final String TYPE = "AWS::ApiGateway::ApiKey";
     private static final String NOT_FOUND = "NotFoundException";
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
     /** Well under AWS's 1024-character name limit, and in line with the other generated names. */
     private static final int GENERATED_NAME_MAX = 128;
 
@@ -82,11 +84,11 @@ public class ApiGatewayApiKeyCfnProvisioner implements CfnResourceProvisioner {
         if (customerId != null && !customerId.isBlank()) {
             request.put("customerId", customerId);
         }
-        Boolean enabled = resolveBoolean(props, "Enabled", ctx);
+        Boolean enabled = ctx.resolveOptionalBoolean(props, "Enabled");
         if (enabled != null) {
             request.put("enabled", enabled);
         }
-        Boolean generateDistinctId = resolveBoolean(props, "GenerateDistinctId", ctx);
+        Boolean generateDistinctId = ctx.resolveOptionalBoolean(props, "GenerateDistinctId");
         if (generateDistinctId != null) {
             request.put("generateDistinctId", generateDistinctId);
         }
@@ -110,7 +112,7 @@ public class ApiGatewayApiKeyCfnProvisioner implements CfnResourceProvisioner {
         if (value != null && !value.isBlank()) {
             rejectIfChanged("Value", existing.getValue(), value);
         }
-        Boolean requestedDistinct = resolveBoolean(props, "GenerateDistinctId", ctx);
+        Boolean requestedDistinct = ctx.resolveOptionalBoolean(props, "GenerateDistinctId");
         if (requestedDistinct != null) {
             boolean existingDistinct = !Objects.equals(existing.getId(), existing.getValue());
             if (requestedDistinct != existingDistinct) {
@@ -119,7 +121,7 @@ public class ApiGatewayApiKeyCfnProvisioner implements CfnResourceProvisioner {
         }
 
         // Enabled defaults to false when the template omits it, as in the AWS registry schema.
-        Boolean enabled = resolveBoolean(props, "Enabled", ctx);
+        Boolean enabled = ctx.resolveOptionalBoolean(props, "Enabled");
         List<Map<String, String>> patches = patchesTo(existing, ctx.resolveOptional(props, "CustomerId"),
                 ctx.resolveOptional(props, "Description"), enabled != null && enabled);
         Map<String, String> desiredTags = ctx.resolveTags(props, "Tags");
@@ -182,11 +184,6 @@ public class ApiGatewayApiKeyCfnProvisioner implements CfnResourceProvisioner {
         r.getAttributes().put("APIKeyId", key.getId());
     }
 
-    private static Boolean resolveBoolean(JsonNode props, String name, ProvisionContext ctx) {
-        String resolved = ctx.resolveOptional(props, name);
-        return resolved == null || resolved.isBlank() ? null : Boolean.parseBoolean(resolved);
-    }
-
     private static void rejectIfChanged(String property, String existing, String requested) {
         if (!Objects.equals(blankToNull(existing), blankToNull(requested))) {
             throw replacementNotSupported(property);
@@ -244,16 +241,16 @@ public class ApiGatewayApiKeyCfnProvisioner implements CfnResourceProvisioner {
                 "APIKeyId", (createdId, region) -> delete(TYPE, createdId, region))) {
             return true;
         }
-        String region = snapshot.path("region").asText();
-        String id = snapshot.path("id").asText();
+        String region = JsonNodes.asText(snapshot.path("region"));
+        String id = JsonNodes.asText(snapshot.path("id"));
         ApiKey live = apiGatewayService.getApiKey(region, id);
         Map<String, String> tags = new HashMap<>();
-        snapshot.path("tags").fields().forEachRemaining(tag -> tags.put(tag.getKey(), tag.getValue().asText()));
+        snapshot.path("tags").properties().iterator().forEachRemaining(tag -> tags.put(tag.getKey(), JsonNodes.asText(tag.getValue())));
         if (!tags.equals(live.getTags())) {
             apiGatewayService.restoreApiKeyTags(region, id, tags);
         }
         List<Map<String, String>> patches = patchesTo(live, CfnRollback.snapshotText(snapshot, "customerId"),
-                CfnRollback.snapshotText(snapshot, "description"), snapshot.path("enabled").asBoolean());
+                CfnRollback.snapshotText(snapshot, "description"), JsonNodes.asBoolean(snapshot.path("enabled"), false));
         if (!patches.isEmpty()) {
             apiGatewayService.updateApiKey(region, id, patches);
         }

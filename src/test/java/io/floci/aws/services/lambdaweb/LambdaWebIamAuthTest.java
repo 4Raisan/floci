@@ -1,7 +1,7 @@
 package io.floci.aws.services.lambdaweb;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.services.iam.IamPolicyEvaluator;
 import io.floci.aws.services.iam.IamService;
 import io.floci.aws.services.iam.IamService.CallerArns;
@@ -12,15 +12,16 @@ import io.floci.aws.services.lambdaweb.LambdaWebIamAuth.Inbound;
 import io.floci.aws.services.lambdaweb.LambdaWebService.WebFunctionTarget;
 import io.floci.aws.services.lambdaweb.model.WebFunction;
 import io.floci.aws.services.lambdaweb.model.WebFunctionEndpoint;
+import io.floci.aws.testing.ParallelLocks;
 import io.netty.handler.codec.http.QueryStringDecoder;
 import io.vertx.core.MultiMap;
 import jakarta.enterprise.inject.Instance;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -29,7 +30,6 @@ import java.util.Optional;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -37,6 +37,7 @@ import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+@ResourceLock(ParallelLocks.PORTS)
 class LambdaWebIamAuthTest {
 
     private static final String ACCOUNT = "111111111111";
@@ -56,7 +57,7 @@ class LambdaWebIamAuthTest {
     @SuppressWarnings("unchecked")
     private final Instance<ScpProvider> scpProvider = mock(Instance.class);
     private final LambdaWebIamAuth iamAuth = new LambdaWebIamAuth(config, iamService,
-            new IamPolicyEvaluator(new ObjectMapper()), scpProvider);
+            new IamPolicyEvaluator(JacksonConfig.jsonMapper()), scpProvider);
     private final WebFunction function = new WebFunction();
     private final WebFunctionEndpoint endpoint = new WebFunctionEndpoint();
 
@@ -149,21 +150,6 @@ class LambdaWebIamAuthTest {
         assertFalse(allows(signer().sigV4a("*").sign("GET", HOST, "/").withHeader("X-Amz-Content-SHA256", null)));
         assertFalse(allows(signer().sigV4a("*").signedAt(Instant.now().minus(Duration.ofMinutes(6)))
                 .sign("GET", HOST, "/")));
-    }
-
-    @Test
-    void aRegionSetIsCommaSeparatedPatternsWhereOnlyAStarIsAWildcard() {
-        for (String covering : List.of("*", "**", "us-*", "*-west-2", "us-*-2", "u*-w*-2", "us-west-2*", "US-WEST-2",
-                "us-east-1,us-west-2", "us-west-2, us-east-1", "eu-*,us-west-*")) {
-            assertTrue(LambdaWebIamAuth.regionSetCovers(covering, "us-west-2"), covering);
-        }
-        for (String other : Arrays.asList(null, "", "us-east-1", "us-east-*", "us-west-?", "us-west", "us-west-2a",
-                "aws-global", "us-west-2;us-east-1", "us-east-1, us-west-2", "us-west-2,", ",us-west-2")) {
-            assertFalse(LambdaWebIamAuth.regionSetCovers(other, "us-west-2"), other);
-        }
-        String manyStars = "*".repeat(5000) + "Z";
-        assertFalse(assertTimeoutPreemptively(Duration.ofSeconds(1),
-                () -> LambdaWebIamAuth.regionSetCovers(manyStars, "us-west-2")));
     }
 
     @Test
@@ -308,7 +294,7 @@ class LambdaWebIamAuthTest {
         Map<String, String> forged = new HashMap<>(iamAuth.cloudFrontSignature(DISTRIBUTION_ARN));
         forged.put("lambda-web-cloudfront-key", "0".repeat(64));
         assertFalse(allowsCloudFront(forged));
-        LambdaWebIamAuth another = new LambdaWebIamAuth(config, iamService, new IamPolicyEvaluator(new ObjectMapper()),
+        LambdaWebIamAuth another = new LambdaWebIamAuth(config, iamService, new IamPolicyEvaluator(JacksonConfig.jsonMapper()),
                 scpProvider);
         assertFalse(allowsCloudFront(another.cloudFrontSignature(DISTRIBUTION_ARN)));
         assertFalse(allowsCloudFront(iamAuth.cloudFrontSignature("E2EXAMPLE")));

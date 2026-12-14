@@ -1,13 +1,13 @@
 package io.floci.aws.services.lambda;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.lambda.model.LambdaAlias;
+import io.floci.core.storage.StorageBackend;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import tools.jackson.core.type.TypeReference;
 
 import java.util.List;
 import java.util.Map;
@@ -84,6 +84,12 @@ public class LambdaAliasStore {
                     alias -> accountId.equals(AwsArnUtils.accountOrDefault(alias.getAliasArn(), "")));
         }
         return backend.get(key(region, functionName, aliasName));
+    }
+
+    /** As {@link #getForAccount}, reading a pre-multi-account alias in place instead of moving it. */
+    public Optional<LambdaAlias> readForAccount(
+            String accountId, String region, String functionName, String aliasName) {
+        return AccountAwareStorageBackend.readInAccount(backend, accountId, key(region, functionName, aliasName));
     }
 
     public Optional<LambdaAlias> getByUrlId(String urlId) {

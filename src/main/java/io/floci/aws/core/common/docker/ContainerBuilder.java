@@ -4,15 +4,16 @@ import com.github.dockerjava.api.model.AccessMode;
 import com.github.dockerjava.api.model.Bind;
 import com.github.dockerjava.api.model.Device;
 import com.github.dockerjava.api.model.DeviceRequest;
+import com.github.dockerjava.api.model.HealthCheck;
 import com.github.dockerjava.api.model.LogConfig;
 import com.github.dockerjava.api.model.Mount;
 import com.github.dockerjava.api.model.MountType;
+import com.github.dockerjava.api.model.Ulimit;
 import com.github.dockerjava.api.model.Volume;
 import com.github.dockerjava.api.model.VolumesFrom;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.config.NetworkExposureGuard;
 import io.floci.aws.core.common.dns.EmbeddedDnsServer;
-import io.floci.aws.services.lambda.launcher.ImageCacheService;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 
@@ -53,17 +54,28 @@ public class ContainerBuilder {
     private final EmbeddedDnsServer embeddedDnsServer;
     private final CurrentContainerNetworkResolver currentContainerNetworkResolver;
     private final ContainerEngineDetector containerEngineDetector;
+    private final GelfLogListener gelfLogListener;
 
     @Inject
     public ContainerBuilder(EmulatorConfig config, DockerHostResolver dockerHostResolver,
                             EmbeddedDnsServer embeddedDnsServer,
                             CurrentContainerNetworkResolver currentContainerNetworkResolver,
-                            ContainerEngineDetector containerEngineDetector) {
+                            ContainerEngineDetector containerEngineDetector,
+                            GelfLogListener gelfLogListener) {
         this.config = config;
         this.dockerHostResolver = dockerHostResolver;
         this.embeddedDnsServer = embeddedDnsServer;
         this.currentContainerNetworkResolver = currentContainerNetworkResolver;
         this.containerEngineDetector = containerEngineDetector;
+        this.gelfLogListener = gelfLogListener;
+    }
+
+    public ContainerBuilder(EmulatorConfig config, DockerHostResolver dockerHostResolver,
+                            EmbeddedDnsServer embeddedDnsServer,
+                            CurrentContainerNetworkResolver currentContainerNetworkResolver,
+                            ContainerEngineDetector containerEngineDetector) {
+        this(config, dockerHostResolver, embeddedDnsServer, currentContainerNetworkResolver,
+                containerEngineDetector, GelfLogListener.disabled());
     }
 
     public ContainerBuilder(EmulatorConfig config, DockerHostResolver dockerHostResolver,
@@ -84,8 +96,12 @@ public class ContainerBuilder {
      * @return a new Builder instance
      */
     public Builder newContainer(String image) {
-        return new Builder(resolveImage(image), config, dockerHostResolver, embeddedDnsServer,
+        Builder builder = new Builder(resolveImage(image), config, dockerHostResolver, embeddedDnsServer,
                 currentContainerNetworkResolver, containerEngineDetector);
+        if (gelfLogListener.enabled()) {
+            builder.logDriver = gelfLogListener;
+        }
+        return builder;
     }
 
     /**
@@ -96,6 +112,26 @@ public class ContainerBuilder {
      */
     public Optional<String> resolveDockerNetwork(Optional<String> serviceNetwork) {
         return resolveDockerNetwork(serviceNetwork, config, currentContainerNetworkResolver);
+    }
+
+    /**
+     * The address {@link Builder#withEmbeddedDns} hands a container as its first resolver, when a
+     * container on the network {@link Builder#withDockerNetwork} picks for {@code serviceNetwork} can
+     * reach it; empty when it cannot or the embedded DNS server is not running. Exposed for a container
+     * that must name that resolver alone in a file of its own, as a k3s node does for its pods, where an
+     * unreachable one leaves no resolver at all. Floci in a container listens on its own address on its
+     * own network, which Docker isolates from every other user-defined network. Floci running natively
+     * listens on the Docker bridge address, which every container already gets as its resolver.
+     */
+    public Optional<String> embeddedDnsServerIpReachableOn(Optional<String> serviceNetwork) {
+        Optional<String> dnsServerIp = embeddedDnsServer != null ? embeddedDnsServer.getServerIp() : Optional.empty();
+        Optional<String> flociNetwork = currentContainerNetworkResolver != null
+                ? currentContainerNetworkResolver.resolveNetworkName()
+                : Optional.empty();
+        if (dnsServerIp.isEmpty() || flociNetwork.isEmpty()) {
+            return dnsServerIp;
+        }
+        return resolveDockerNetwork(serviceNetwork).equals(flociNetwork) ? dnsServerIp : Optional.empty();
     }
 
     private static Optional<String> resolveDockerNetwork(Optional<String> serviceNetwork, EmulatorConfig config,
@@ -226,10 +262,17 @@ public class ContainerBuilder {
         private final List<Device> devices = new ArrayList<>();
         private Long shmSizeBytes;
         private final Map<String, String> tmpfs = new HashMap<>();
+        private final Map<String, String> storageOpts = new HashMap<>();
         private Long memorySwapBytes;
         private Long memorySwappiness;
+        private final List<Ulimit> ulimits = new ArrayList<>();
         private boolean javaTrustStore;
         private String dnsName;
+        private final List<String> joinedNetworks = new ArrayList<>();
+        private HealthCheck healthCheck;
+        private String httpsFlociEndpoint;
+        private GelfLogListener logDriver;
+        private boolean pushedLogs;
 
         Builder(String image, EmulatorConfig config, DockerHostResolver dockerHostResolver,
                 EmbeddedDnsServer embeddedDnsServer,
@@ -264,6 +307,15 @@ public class ContainerBuilder {
          */
         public Builder withEnv(List<String> env) {
             this.env.addAll(env);
+            return this;
+        }
+
+        /**
+         * Removes the environment variable {@code key}, however many times it was added.
+         */
+        public Builder withoutEnv(String key) {
+            String entry = key + "=";
+            this.env.removeIf(variable -> variable.startsWith(entry));
             return this;
         }
 
@@ -320,7 +372,12 @@ public class ContainerBuilder {
          * 1024 CPU units is one vCPU.
          */
         public Builder withCpuUnits(int cpuUnits) {
-            this.nanoCpus = cpuUnits * 1_000_000_000L / 1024L;
+            return withNanoCpus(cpuUnits * 1_000_000_000L / 1024L);
+        }
+
+        /** Sets the CPU quota in billionths of a CPU. */
+        public Builder withNanoCpus(long nanoCpus) {
+            this.nanoCpus = nanoCpus;
             return this;
         }
 
@@ -361,7 +418,22 @@ public class ContainerBuilder {
         }
 
         /**
-         * Adds a port binding from container port to a specific host port.
+         * Names Floci over https, {@code httpsFlociEndpoint}, instead of over http in the container's
+         * {@code AWS_ENDPOINT_URL} and {@code FLOCI_ENDPOINT}, once the container trusts Floci's CA: the CA bundle
+         * went in, the Java trust store too when {@link #withJavaTrustStore} asked for it, and neither the
+         * environment nor, for the JVM's options, the image names a trust store of its own. Otherwise both stay
+         * http. Only Floci's own entry for each is switched, the first in the environment, so an entry the workload
+         * adds after it, which the container gets instead, is kept as it is. For a container whose every runtime
+         * reads the CA bundle's variables, or the Java trust store, so an https endpoint works wherever http did.
+         */
+        public Builder withHttpsFlociEndpoint(String httpsFlociEndpoint) {
+            this.httpsFlociEndpoint = httpsFlociEndpoint;
+            return this;
+        }
+
+        /**
+         * Adds a port binding from container port to a specific host port, on the host address
+         * {@link PublishedPortAddress} chooses: the same reach as Floci's own listener.
          */
         public Builder withPortBinding(int containerPort, int hostPort) {
             this.portBindings.put(containerPort, hostPort);
@@ -374,7 +446,8 @@ public class ContainerBuilder {
          *
          * <p>Use this for a port whose reachability is an operator decision rather than a fixed
          * property of the container: the caller passes the configured address through, and a null
-         * or blank one falls back to Docker's own default of publishing on every interface.
+         * or blank one falls back to {@link PublishedPortAddress}'s address, as
+         * {@link #withPortBinding(int, int)} does.
          */
         public Builder withPortBinding(int containerPort, int hostPort, String hostIp) {
             withPortBinding(containerPort, hostPort);
@@ -398,8 +471,8 @@ public class ContainerBuilder {
         }
 
         /**
-         * Adds a port binding with dynamic host port allocation.
-         * Use this when you don't care which host port is used.
+         * Adds a port binding with dynamic host port allocation, on the host address
+         * {@link PublishedPortAddress} chooses. Use this when you don't care which host port is used.
          */
         public Builder withDynamicPort(int containerPort) {
             return withPortBinding(containerPort, 0);
@@ -441,6 +514,26 @@ public class ContainerBuilder {
          */
         public Builder withDnsName(String name) {
             this.dnsName = name;
+            return this;
+        }
+
+        /**
+         * Joins the container to {@code network} too, a user-defined network, before it starts, with no alias of its
+         * own there, so it reaches the containers on that network from its first moment.
+         */
+        public Builder withJoinedNetwork(String network) {
+            if (network != null && !network.isBlank() && !joinedNetworks.contains(network)) {
+                joinedNetworks.add(network);
+            }
+            return this;
+        }
+
+        /**
+         * Replaces the image's HEALTHCHECK. Docker takes a member left unset from the image's, and a test of
+         * {@code NONE} turns the image's check off.
+         */
+        public Builder withHealthCheck(HealthCheck healthCheck) {
+            this.healthCheck = healthCheck;
             return this;
         }
 
@@ -568,6 +661,16 @@ public class ContainerBuilder {
             this.logConfig = new LogConfig(
                     LogConfig.LoggingType.JSON_FILE,
                     Map.of("max-size", maxSize, "max-file", maxFile));
+            return this;
+        }
+
+        /**
+         * Marks a container whose owner attaches its log with one of the {@code attachPolled} methods of
+         * {@link ContainerLogStreamer}. In the opt-in log-driver mode the daemon then pushes that log to Floci
+         * instead of Floci reading it on a timer; a container nobody attaches keeps its json-file log.
+         */
+        public Builder withPushedLogs() {
+            this.pushedLogs = true;
             return this;
         }
 
@@ -755,6 +858,14 @@ public class ContainerBuilder {
         }
 
         /**
+         * Sets a storage driver option for the container's writable layer ({@code --storage-opt}).
+         */
+        public Builder withStorageOpt(String key, String value) {
+            this.storageOpts.put(key, value);
+            return this;
+        }
+
+        /**
          * Caps memory plus swap ({@code --memory-swap}); a value equal to the memory limit means
          * the container does not swap.
          */
@@ -768,6 +879,14 @@ public class ContainerBuilder {
          */
         public Builder withMemorySwappiness(long memorySwappiness) {
             this.memorySwappiness = memorySwappiness;
+            return this;
+        }
+
+        /**
+         * Sets a resource limit ({@code --ulimit name=soft:hard}), {@code -1} meaning unlimited.
+         */
+        public Builder withUlimit(String name, long softLimit, long hardLimit) {
+            this.ulimits.add(new Ulimit(name, softLimit, hardLimit));
             return this;
         }
 
@@ -828,6 +947,16 @@ public class ContainerBuilder {
          * Builds the immutable ContainerSpec.
          */
         public ContainerSpec build() {
+            LogConfig effectiveLogConfig = logConfig;
+            Map<String, String> effectiveLabels = labels;
+            if (pushedLogs && logDriver != null && logConfig != null
+                    && logConfig.getType() == LogConfig.LoggingType.JSON_FILE) {
+                // The opt-in log-driver mode: the daemon pushes this container's log to Floci.
+                String token = GelfLogListener.newToken();
+                effectiveLabels = new HashMap<>(labels);
+                effectiveLabels.put(GelfLogListener.LOG_TOKEN_LABEL, token);
+                effectiveLogConfig = logDriver.logConfigFor(token, logConfig.getConfig());
+            }
             return new ContainerSpec(
                     image,
                     name,
@@ -843,8 +972,8 @@ public class ContainerBuilder {
                     List.copyOf(binds),
                     List.copyOf(volumesFrom),
                     List.copyOf(extraHosts),
-                    Map.copyOf(labels),
-                    logConfig,
+                    Map.copyOf(effectiveLabels),
+                    effectiveLogConfig,
                     privileged,
                     cgroupnsMode,
                     List.copyOf(dnsServers),
@@ -859,9 +988,13 @@ public class ContainerBuilder {
                     Map.copyOf(portBindingHostIps),
                     init,
                     new LinuxOptions(List.copyOf(capAdd), List.copyOf(capDrop), List.copyOf(devices),
-                            shmSizeBytes, Map.copyOf(tmpfs), memorySwapBytes, memorySwappiness),
+                            shmSizeBytes, Map.copyOf(tmpfs), Map.copyOf(storageOpts),
+                            memorySwapBytes, memorySwappiness, List.copyOf(ulimits)),
                     javaTrustStore,
-                    dnsName
+                    dnsName,
+                    List.copyOf(joinedNetworks),
+                    healthCheck,
+                    httpsFlociEndpoint
             );
         }
     }

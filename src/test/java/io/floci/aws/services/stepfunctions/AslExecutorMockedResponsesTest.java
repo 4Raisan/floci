@@ -1,9 +1,9 @@
 package io.floci.aws.services.stepfunctions;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.services.lambda.LambdaExecutorService;
+import io.floci.aws.services.s3.S3Service;
 import io.floci.aws.services.stepfunctions.model.Execution;
 import io.floci.aws.services.stepfunctions.model.HistoryEvent;
 import io.floci.aws.services.stepfunctions.model.MockedResponseStep;
@@ -11,9 +11,12 @@ import io.floci.aws.services.stepfunctions.model.MockedTestCase;
 import io.floci.aws.services.stepfunctions.model.StateMachine;
 import io.quarkus.test.junit.QuarkusTest;
 import io.vertx.mutiny.core.Vertx;
+import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -21,8 +24,12 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -33,7 +40,7 @@ class AslExecutorMockedResponsesTest {
     private static final String ACCOUNT = "000000000000";
     private static final String UNSUPPORTED_RESOURCE = "arn:aws:states:::unsupported:invoke";
 
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final ObjectMapper objectMapper = JacksonConfig.jsonMapper();
     private LambdaExecutorService lambdaExecutor;
     private AslExecutor executor;
 
@@ -108,8 +115,8 @@ class AslExecutorMockedResponsesTest {
 
         assertEquals("SUCCEEDED", execution.getStatus());
         JsonNode output = objectMapper.readTree(execution.getOutput());
-        assertEquals("ApiGateway.422", output.path("Error").asText());
-        assertEquals("Unprocessable", output.path("Cause").asText());
+        assertEquals("ApiGateway.422", output.path("Error").asString());
+        assertEquals("Unprocessable", output.path("Cause").asString());
     }
 
     @Test
@@ -198,8 +205,8 @@ class AslExecutorMockedResponsesTest {
         Execution firstExecution = run(definition, mocks, "{}", "first-execution");
         Execution secondExecution = run(definition, mocks, "{}", "second-execution");
 
-        assertEquals("first", objectMapper.readTree(firstExecution.getOutput()).path("value").asText());
-        assertEquals("first", objectMapper.readTree(secondExecution.getOutput()).path("value").asText());
+        assertEquals("first", objectMapper.readTree(firstExecution.getOutput()).path("value").asString());
+        assertEquals("first", objectMapper.readTree(secondExecution.getOutput()).path("value").asString());
     }
 
     @Test
@@ -281,6 +288,42 @@ class AslExecutorMockedResponsesTest {
 
     private MockedResponseStep throwStep(int from, int to, String error, String cause) {
         return new MockedResponseStep(from, to, null, error, cause);
+    }
+
+    /** A test case cannot mock a Map state, whose S3 calls stay real, so a mocked execution is evaluated on them too. */
+    @Test
+    void aMockedExecutionsMapS3CallsAreEvaluatedUnderEnforcement() {
+        LambdaTaskAuthorizer authorizer = mock(LambdaTaskAuthorizer.class);
+        S3Service s3 = mock(S3Service.class);
+        when(s3.listObjects(any(), any(), any(), anyInt())).thenReturn(List.of());
+        EmulatorConfig config = mock(EmulatorConfig.class, RETURNS_DEEP_STUBS);
+        when(config.services().stepfunctions().maxWaitSeconds()).thenReturn(30);
+        when(config.services().iam().enforcementEnabled()).thenReturn(true);
+        @SuppressWarnings("unchecked")
+        Instance<StepFunctionsService> sfnService = mock(Instance.class);
+        when(sfnService.get()).thenReturn(mock(StepFunctionsService.class));
+        executor = AslExecutorFixture.builder()
+                .lambdaExecutor(lambdaExecutor)
+                .lambdaTaskAuthorizer(authorizer)
+                .s3Service(s3)
+                .sfnService(sfnService)
+                .objectMapper(objectMapper)
+                .config(config)
+                .vertx(vertx)
+                .customResourceLiveness(null)
+                .build();
+        String definition = """
+                {"StartAt":"Run","States":{"Run":{"Type":"Map","End":true,
+                  "ItemReader":{"Resource":"arn:aws:states:::s3:listObjectsV2","Parameters":{"Bucket":"b"}},
+                  "ItemProcessor":{"ProcessorConfig":{"Mode":"DISTRIBUTED","ExecutionType":"STANDARD"},
+                    "StartAt":"Item","States":{"Item":{"Type":"Pass","End":true}}}}}}
+                """;
+
+        Execution mocked = run(definition, testCase(Map.of("Elsewhere", List.of())), "{}", "mocked");
+
+        assertEquals("SUCCEEDED", mocked.getStatus(), mocked.getCause());
+        verify(authorizer).authorizeMapS3(any(), eq("States.ItemReaderFailed"), any());
+        verify(s3).listObjects(eq("b"), any(), any(), anyInt());
     }
 
     private Execution run(String definition, MockedTestCase mocks) {

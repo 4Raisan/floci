@@ -3,7 +3,9 @@ package io.floci.aws.services.scheduler;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.Resettable;
+import io.floci.aws.core.common.SweepWorker;
 import io.floci.aws.services.scheduler.SchedulerExpressionParser.Kind;
 import io.floci.aws.services.scheduler.model.DeadLetterConfig;
 import io.floci.aws.services.scheduler.model.RetryPolicy;
@@ -13,11 +15,13 @@ import io.floci.aws.services.sqs.SqsService;
 import io.floci.aws.services.sqs.model.MessageAttributeValue;
 import io.quarkus.runtime.ShutdownEvent;
 import io.quarkus.runtime.StartupEvent;
+import jakarta.annotation.Priority;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
 
+import java.time.Clock;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -26,17 +30,16 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 
 /**
  * Fires EventBridge Scheduler targets when schedules are due.
  *
- * A single background thread ticks on a fixed interval, scans all persisted
- * schedules, and invokes the target of any schedule whose next fire time has
- * passed. Per-schedule "last fire" state is kept in memory (by schedule ARN);
- * restarts reset it, matching the emulator's loose durability expectations.
+ * A single background thread scans all persisted
+ * schedules and invokes the target of any schedule whose next fire time has
+ * passed. When a schedule last fired is stored with the schedule
+ * ({@link Schedule#getLastFiredAt}), so with persistence on a restart neither fires a one-time
+ * schedule again nor fires an immediate catch-up for a rate or cron schedule.
  *
  * Scope of the initial implementation:
  * <ul>
@@ -71,62 +74,76 @@ public class ScheduleDispatcher implements Resettable {
     private final ScheduleInvoker invoker;
     private final SqsService sqsService;
     private final String baseUrl;
-    private final String defaultRegion;
+    private final RegionResolver regionResolver;
     private final long tickIntervalSeconds;
-    private final boolean enabled;
-    private final ScheduledExecutorService executor;
-    private final ConcurrentHashMap<String, Instant> lastFireByArn = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, Boolean> firedOnceByArn = new ConcurrentHashMap<>();
+    private final SweepWorker worker;
     private final ConcurrentHashMap<Occurrence, Delivery> pendingRetries = new ConcurrentHashMap<>();
 
     @Inject
     public ScheduleDispatcher(SchedulerService schedulerService,
                               ScheduleInvoker invoker,
                               SqsService sqsService,
-                              EmulatorConfig config) {
+                              EmulatorConfig config,
+                              RegionResolver regionResolver) {
+        this(schedulerService, invoker, sqsService, config, regionResolver, null, Clock.systemUTC());
+    }
+
+    ScheduleDispatcher(SchedulerService schedulerService,
+                       ScheduleInvoker invoker,
+                       SqsService sqsService,
+                       EmulatorConfig config,
+                       RegionResolver regionResolver,
+                       ScheduledExecutorService executor,
+                       Clock clock) {
         this.schedulerService = schedulerService;
         this.invoker = invoker;
         this.sqsService = sqsService;
         this.baseUrl = config.baseUrl();
-        this.defaultRegion = config.defaultRegion();
-        this.tickIntervalSeconds = config.services().scheduler().tickIntervalSeconds();
-        this.enabled = config.services().scheduler().enabled()
-                && config.services().scheduler().invocationEnabled();
-        this.executor = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "scheduler-dispatcher");
-            t.setDaemon(true);
-            return t;
-        });
+        this.regionResolver = regionResolver;
+        EmulatorConfig.SchedulerServiceConfig scheduler = config.services().scheduler();
+        boolean enabled = scheduler.enabled() && scheduler.invocationEnabled();
+        this.tickIntervalSeconds = scheduler.tickIntervalSeconds();
+        if (executor == null) {
+            this.worker = new SweepWorker("scheduler-dispatcher", enabled, tickIntervalSeconds, false, this::dispatchDueSchedules);
+        } else {
+            this.worker = new SweepWorker("scheduler-dispatcher", tickIntervalSeconds, false, this::dispatchDueSchedules,
+                    enabled ? executor : null, clock);
+        }
     }
 
     void onStart(@Observes StartupEvent ignored) {
-        if (!enabled) {
+        if (!worker.active()) {
             LOG.info("Scheduler dispatcher disabled by configuration");
             return;
         }
-        executor.scheduleAtFixedRate(this::tickSafely, tickIntervalSeconds, tickIntervalSeconds, TimeUnit.SECONDS);
-        LOG.infov("Scheduler dispatcher started (tick every {0}s)", tickIntervalSeconds);
+        worker.start();
+        LOG.infov("Scheduler dispatcher started (delay between scans {0}s)", tickIntervalSeconds);
     }
 
-    void onStop(@Observes ShutdownEvent ignored) {
-        executor.shutdownNow();
+    void onStop(@Observes @Priority(1000) ShutdownEvent ignored) {
+        worker.stop();
     }
 
+    @Override
+    public void beforeReset() {
+        worker.pause();
+    }
+
+    @Override
     public void clear() {
-        lastFireByArn.clear();
-        firedOnceByArn.clear();
         pendingRetries.clear();
     }
 
-    void tickSafely() {
-        try {
-            tick(Instant.now());
-        } catch (Throwable t) {
-            LOG.warnv("Scheduler dispatcher tick failed: {0}", t.getMessage());
-        }
+    @Override
+    public void afterReset() {
+        worker.resume();
     }
 
     void tick(Instant now) {
+        worker.tick(now);
+    }
+
+    private void dispatchDueSchedules(Instant now) {
         List<Schedule> schedules = schedulerService.listAllSchedules();
         // Retry only occurrences that failed on earlier ticks, and retry them after evaluation so a
         // schedule deleted on completion is not evaluated again from this tick's stale listing.
@@ -214,18 +231,16 @@ public class ScheduleDispatcher implements Resettable {
     private Instant computeNextFire(Schedule schedule, Kind kind, Instant now) {
         String expr = schedule.getScheduleExpression();
         String tz = schedule.getScheduleExpressionTimezone();
-        String arn = schedule.getArn();
+        Instant lastFire = schedule.getLastFiredAt();
 
         return switch (kind) {
             case AT -> {
-                if (firedOnceByArn.containsKey(arn)) {
-                    yield null;
-                }
-                yield SchedulerExpressionParser.parseAt(expr, tz);
+                // Fired once its time came, unless it has fired since: an update to a later time re-arms it.
+                Instant at = SchedulerExpressionParser.parseAt(expr, tz);
+                yield lastFire != null && !lastFire.isBefore(at) ? null : at;
             }
             case RATE -> {
                 long intervalMs = SchedulerExpressionParser.parseRateMillis(expr);
-                Instant lastFire = lastFireByArn.get(arn);
                 if (lastFire != null) {
                     yield lastFire.plusMillis(intervalMs);
                 }
@@ -233,9 +248,8 @@ public class ScheduleDispatcher implements Resettable {
                         : schedule.getCreationDate() != null ? schedule.getCreationDate() : now;
             }
             case CRON -> {
-                Instant base = lastFireByArn.getOrDefault(arn, schedule.getCreationDate() != null
-                        ? schedule.getCreationDate()
-                        : now.minusSeconds(1));
+                Instant base = lastFire != null ? lastFire
+                        : schedule.getCreationDate() != null ? schedule.getCreationDate() : now.minusSeconds(1);
                 yield SchedulerExpressionParser.nextCronFire(expr, base, tz);
             }
         };
@@ -278,8 +292,6 @@ public class ScheduleDispatcher implements Resettable {
         try {
             schedulerService.deleteScheduleForAccount(
                     schedule.getAccountId(), schedule.getName(), schedule.getGroupName(), regionOf(schedule));
-            lastFireByArn.remove(schedule.getArn());
-            firedOnceByArn.remove(schedule.getArn());
         } catch (Exception e) {
             LOG.warnv("Post-completion delete failed for {0}: {1}", schedule.getArn(), e.getMessage());
         }
@@ -361,8 +373,8 @@ public class ScheduleDispatcher implements Resettable {
     }
 
     private void recordFire(Schedule schedule, Instant now) {
-        lastFireByArn.put(schedule.getArn(), now);
-        firedOnceByArn.put(schedule.getArn(), Boolean.TRUE);
+        schedule.setLastFiredAt(now);
+        schedulerService.recordFire(schedule, regionOf(schedule), now);
     }
 
     private static boolean isDeleteAfterCompletion(Schedule schedule) {
@@ -370,7 +382,7 @@ public class ScheduleDispatcher implements Resettable {
     }
 
     private String regionOf(Schedule schedule) {
-        return ScheduleInvoker.regionOf(schedule, defaultRegion);
+        return regionResolver.regionOf(schedule.getArn());
     }
 
     private record Occurrence(String scheduleArn, Instant scheduledAt) {

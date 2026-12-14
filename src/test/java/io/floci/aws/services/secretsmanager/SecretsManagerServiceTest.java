@@ -1,11 +1,9 @@
 package io.floci.aws.services.secretsmanager;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.InMemoryStorage;
 import io.floci.aws.services.kms.KmsService;
 import io.floci.aws.services.kms.model.KmsKey;
 import io.floci.aws.services.lambda.LambdaService;
@@ -13,6 +11,7 @@ import io.floci.aws.services.lambda.model.InvocationType;
 import io.floci.aws.services.lambda.model.InvokeResult;
 import io.floci.aws.services.secretsmanager.model.Secret;
 import io.floci.aws.services.secretsmanager.model.SecretVersion;
+import io.floci.core.storage.InMemoryStorage;
 import org.apache.commons.lang3.RandomStringUtils;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -20,14 +19,19 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
+import tools.jackson.databind.JsonNode;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.*;
 
 class SecretsManagerServiceTest {
@@ -39,6 +43,21 @@ class SecretsManagerServiceTest {
     @BeforeEach
     void setUp() {
         service = new SecretsManagerService(new InMemoryStorage<>(), 30);
+    }
+
+    @Test
+    void storedTagsUseExactIndexedArnWithoutScanningOrReadingValues() {
+        InMemoryStorage<String, Secret> storage = Mockito.spy(new InMemoryStorage<>());
+        SecretsManagerService indexed = new SecretsManagerService(storage, 30);
+        Secret secret = indexed.createSecret("path/name-ABCDEF", "value", null, null, null,
+                List.of(new Secret.Tag("Access", "allowed")), REGION);
+        Mockito.clearInvocations(storage);
+        assertEquals(Map.of("Access", "allowed"), indexed.storedTags(secret.getArn()));
+        assertNull(secret.getLastAccessedDate());
+        assertEquals(Map.of(), indexed.storedTags(secret.getArn().substring(0, secret.getArn().length() - 7)));
+        assertEquals(Map.of(), indexed.storedTags(secret.getArn() + "x"));
+        assertEquals(Map.of(), indexed.storedTags("not-an-arn"));
+        Mockito.verify(storage, Mockito.never()).scan(ArgumentMatchers.any());
     }
 
     @Test
@@ -109,6 +128,31 @@ class SecretsManagerServiceTest {
 
         SecretVersion previous = service.getSecretValue("my-secret", null, "AWSPREVIOUS", REGION);
         assertEquals("v1", previous.getSecretString());
+    }
+
+    @Test
+    void putSecretValueExplicitCurrentAndPreviousKeepsPreviousOnNewVersionOnly() {
+        String v1Id = service.createSecret("my-secret", "v1", null, null, null, null, REGION).getCurrentVersionId();
+        SecretVersion v2 = service.putSecretValue("my-secret", "v2", null, null, REGION,
+                List.of("AWSCURRENT", "AWSPREVIOUS"));
+
+        Secret described = service.describeSecret("my-secret", REGION);
+        long previousCount = described.getVersions().values().stream()
+                .filter(v -> v.getVersionStages().contains("AWSPREVIOUS")).count();
+        assertEquals(1, previousCount);
+        assertTrue(described.getVersions().get(v2.getVersionId()).getVersionStages().contains("AWSCURRENT"));
+        assertTrue(described.getVersions().get(v2.getVersionId()).getVersionStages().contains("AWSPREVIOUS"));
+        assertFalse(described.getVersions().get(v1Id).getVersionStages().contains("AWSPREVIOUS"));
+    }
+
+    @Test
+    void putSecretValueDefaultMovesPreviousToOldCurrent() {
+        String v1Id = service.createSecret("my-secret", "v1", null, null, null, null, REGION).getCurrentVersionId();
+        SecretVersion v2 = service.putSecretValue("my-secret", "v2", null, null, REGION, null);
+
+        Secret described = service.describeSecret("my-secret", REGION);
+        assertEquals(List.of("AWSPREVIOUS"), described.getVersions().get(v1Id).getVersionStages());
+        assertEquals(List.of("AWSCURRENT"), described.getVersions().get(v2.getVersionId()).getVersionStages());
     }
 
     @Test
@@ -382,7 +426,7 @@ class SecretsManagerServiceTest {
         SecretsManagerService svc = new SecretsManagerService(
                 new InMemoryStorage<String, Secret>(), 30,
                 new RegionResolver("us-east-1", "000000000000"),
-                mockLambda, new ObjectMapper());
+                mockLambda, JacksonConfig.jsonMapper());
 
         svc.createSecret("my-secret", "value", null, null, null, null, REGION);
         
@@ -413,7 +457,7 @@ class SecretsManagerServiceTest {
         SecretsManagerService svc = new SecretsManagerService(
                 new InMemoryStorage<>(), 30,
                 new RegionResolver("us-east-1", "000000000000"),
-                mockLambda, new ObjectMapper());
+                mockLambda, JacksonConfig.jsonMapper());
 
         svc.createSecret("my-secret", "value", null, null, null, null, REGION);
         Secret.RotationRules rules = new Secret.RotationRules(30, null, null);
@@ -447,7 +491,7 @@ class SecretsManagerServiceTest {
         SecretsManagerService svc = new SecretsManagerService(
                 new InMemoryStorage<>(), 30,
                 new RegionResolver("us-east-1", "000000000000"),
-                mockLambda, new ObjectMapper());
+                mockLambda, JacksonConfig.jsonMapper());
 
         // The secret RDS manages: rotated by RDS itself, so it carries no rotation Lambda.
         svc.createSecret("rds!db-1234", "value", null, null, null, null, "rds", REGION);
@@ -588,6 +632,38 @@ class SecretsManagerServiceTest {
         assertFindArnNamesTheSecretTheOperationActsOn(svc, otherAccount.getArn(), REGION);
     }
 
+    @Test
+    void anArnResolvesToTheSecretTheOperationsReadItAsTheCallersBeforeTheOneItsAccountHolds() {
+        AccountAwareStorageBackend<Secret> accountAware =
+                AccountAwareStorageBackend.inMemory("000000000000");
+        SecretsManagerService svc = new SecretsManagerService(accountAware, 30);
+        Secret otherAccount = new Secret();
+        otherAccount.setName("app/core");
+        otherAccount.setArn("arn:aws:secretsmanager:" + REGION + ":111122223333:secret:app/core-AbCdEf");
+        accountAware.putForAccount("111122223333", REGION + "::app/core", otherAccount);
+        String partialArn = "arn:aws:secretsmanager:" + REGION + ":111122223333:secret:app/core";
+        Secret west = svc.createSecret("app/west", "value", null, null, null, null, "eu-west-1");
+
+        assertEquals(Optional.of(otherAccount.getArn()), svc.resolveStoredArn(otherAccount.getArn()));
+        // The caller's own secret, a partial ARN of it in another Region included.
+        assertEquals(Optional.of(west.getArn()), svc.resolveStoredArn(west.getArn()));
+        assertEquals(Optional.of(west.getArn()),
+                svc.resolveStoredArn("arn:aws:secretsmanager:eu-west-1:000000000000:secret:app/west"));
+        assertEquals(west.getArn(), svc.describeSecret(
+                "arn:aws:secretsmanager:eu-west-1:000000000000:secret:app/west", REGION).getArn());
+        // The operations read a partial ARN, or a suffix that account holds nothing under, in the caller's account.
+        assertTrue(svc.resolveStoredArn(partialArn).isEmpty());
+        assertTrue(svc.resolveStoredArn(otherAccount.getArn().replace("AbCdEf", "XyZ789")).isEmpty());
+        // A name or an ARN of no secret resolves nothing.
+        assertTrue(svc.resolveStoredArn("app/west").isEmpty());
+        assertTrue(svc.resolveStoredArn("arn:aws:s3:::app/west").isEmpty());
+
+        // A secret of the caller's own named like the ARN's resource is the one the operations read the ARN as.
+        Secret callers = svc.createSecret("app/core-AbCdEf", "value", null, null, null, null, REGION);
+        assertEquals(Optional.of(callers.getArn()), svc.resolveStoredArn(otherAccount.getArn()));
+        assertFindArnNamesTheSecretTheOperationActsOn(svc, otherAccount.getArn(), REGION);
+    }
+
     /**
      * IAM authorizes {@code findArn}'s answer, or an ARN as given when it has none, so it has to name
      * the secret the operation then acts on.
@@ -676,6 +752,18 @@ class SecretsManagerServiceTest {
         long currentCount = versions.values().stream()
                 .filter(stages -> stages.contains("AWSCURRENT")).count();
         assertEquals(1, currentCount);
+    }
+
+    @Test
+    void listSecretVersionIds_valuelessPendingVersion_isExcluded() {
+        String pendingToken = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
+        service.createSecret("my-secret", "v1", null, null, null, null, REGION);
+        service.putSecretValue("my-secret", null, null, pendingToken, REGION, List.of("AWSPENDING"));
+
+        Map<String, List<String>> versions = service.listSecretVersionIds("my-secret", REGION);
+
+        assertEquals(1, versions.size());
+        assertFalse(versions.containsKey(pendingToken));
     }
 
     @Test
@@ -1060,7 +1148,7 @@ class SecretsManagerServiceTest {
         SecretsManagerService svc = new SecretsManagerService(
                 new InMemoryStorage<>(), 30,
                 new RegionResolver("us-east-1", "000000000000"),
-                mockLambda, new ObjectMapper());
+                mockLambda, JacksonConfig.jsonMapper());
 
         svc.createSecret("my-secret", "value", null, null, null, null, REGION);
         Secret.RotationRules rules = new Secret.RotationRules(30, null, null);
@@ -1078,23 +1166,23 @@ class SecretsManagerServiceTest {
     }
 
     @Test
-    void rotateSecret_actuallyChangesTheStoredSecretValue() throws Exception {
+    void rotateSecret_actuallyChangesTheStoredSecretValue() {
         LambdaService mockLambda = Mockito.mock(LambdaService.class);
         String lambdaArn = "arn:aws:lambda:us-east-1:000000000000:function:rotate";
 
         SecretsManagerService svc = new SecretsManagerService(
                 new InMemoryStorage<>(), 30,
                 new RegionResolver("us-east-1", "000000000000"),
-                mockLambda, new ObjectMapper());
+                mockLambda, JacksonConfig.jsonMapper());
 
         svc.createSecret("my-secret", "old-value", null, null, null, null, REGION);
 
         Mockito.when(mockLambda.invoke(Mockito.anyString(), Mockito.anyString(), Mockito.any(byte[].class), Mockito.any()))
                 .thenAnswer(invocation -> {
                     byte[] payloadBytes = invocation.getArgument(2);
-                    JsonNode payload = new ObjectMapper().readTree(payloadBytes);
-                    String step = payload.get("Step").asText();
-                    String token = payload.get("ClientRequestToken").asText();
+                    JsonNode payload = JacksonConfig.jsonMapper().readTree(payloadBytes);
+                    String step = payload.get("Step").asString();
+                    String token = payload.get("ClientRequestToken").asString();
 
                     switch (step) {
                         case "createSecret" ->
@@ -1110,22 +1198,14 @@ class SecretsManagerServiceTest {
                     return ok;
                 });
 
-        svc.rotateSecret("my-secret", "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-                lambdaArn, null, true, REGION);
-
-        long end = System.currentTimeMillis() + 2000;
-        boolean passed = false;
-        while (System.currentTimeMillis() < end) {
-            try {
-                SecretVersion current = svc.getSecretValue("my-secret", null, "AWSCURRENT", REGION);
-                assertEquals("new-rotated-value", current.getSecretString());
-                passed = true;
-                break;
-            } catch (Throwable t) {
-                Thread.sleep(100);
-            }
+        try {
+            svc.rotateSecret("my-secret", ROTATION_TOKEN, lambdaArn, null, true, REGION);
+            await("AWSCURRENT to contain the rotated value").atMost(Duration.ofSeconds(2))
+                    .untilAsserted(() -> assertEquals("new-rotated-value",
+                            svc.getSecretValue("my-secret", null, "AWSCURRENT", REGION).getSecretString()));
+        } finally {
+            svc.shutdown();
         }
-        assertTrue(passed, "Failed to wait for rotation completion");
     }
 
     @Test
@@ -1136,7 +1216,7 @@ class SecretsManagerServiceTest {
         SecretsManagerService svc = new SecretsManagerService(
                 new InMemoryStorage<String, Secret>(), 30,
                 new RegionResolver("us-east-1", "000000000000"),
-                mockLambda, new ObjectMapper());
+                mockLambda, JacksonConfig.jsonMapper());
 
         svc.createSecret("my-secret", "old-value", null, null, null, null, REGION);
 
@@ -1151,30 +1231,31 @@ class SecretsManagerServiceTest {
     }
 
     @Test
-    void rotateSecret_concurrentCallsLockingWorks() throws Exception {
+    void rotateSecret_concurrentCallsLockingWorks() throws InterruptedException {
         LambdaService mockLambda = Mockito.mock(LambdaService.class);
         String lambdaArn = "arn:aws:lambda:us-east-1:000000000000:function:rotate";
 
         SecretsManagerService svc = new SecretsManagerService(
-                new InMemoryStorage<String, Secret>(), 30,
+                new InMemoryStorage<>(), 30,
                 new RegionResolver("us-east-1", "000000000000"),
-                mockLambda, new ObjectMapper());
+                mockLambda, JacksonConfig.jsonMapper());
 
         svc.createSecret("my-secret", "old-value", null, null, null, null, REGION);
-        
-        CountDownLatch latch = new CountDownLatch(1);
-        
+
+        CountDownLatch pendingStored = new CountDownLatch(1);
+        CountDownLatch finishRotation = new CountDownLatch(1);
+
         Mockito.when(mockLambda.invoke(Mockito.anyString(), Mockito.anyString(), Mockito.any(byte[].class), Mockito.any()))
                 .thenAnswer(invocation -> {
-                    // Create secret and hold the lock on executor to simulate delay
                     byte[] payloadBytes = invocation.getArgument(2);
-                    JsonNode payload = new ObjectMapper().readTree(payloadBytes);
-                    String step = payload.get("Step").asText();
-                    String token = payload.get("ClientRequestToken").asText();
+                    JsonNode payload = JacksonConfig.jsonMapper().readTree(payloadBytes);
+                    String step = payload.get("Step").asString();
+                    String token = payload.get("ClientRequestToken").asString();
 
                     if ("createSecret".equals(step)) {
                         svc.putSecretValue("my-secret", "new-rotated-value", null, token, REGION, List.of("AWSPENDING"));
-                        latch.await();
+                        pendingStored.countDown();
+                        finishRotation.await();
                     }
 
                     InvokeResult ok = new InvokeResult();
@@ -1182,31 +1263,18 @@ class SecretsManagerServiceTest {
                     return ok;
                 });
 
-        // Trigger first rotation
-        svc.rotateSecret("my-secret", "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-                lambdaArn, null, true, REGION);
-                
-        // Wait until AWSPENDING is set by the background thread
-        long end = System.currentTimeMillis() + 2000;
-        boolean pendingFound = false;
-        while (System.currentTimeMillis() < end) {
-            try {
-                svc.getSecretValue("my-secret", null, "AWSPENDING", REGION);
-                pendingFound = true;
-                break;
-            } catch (Exception e) {
-                Thread.sleep(100);
-            }
-        }
-        assertTrue(pendingFound, "AWSPENDING version was not created in time");
+        try {
+            svc.rotateSecret("my-secret", ROTATION_TOKEN, lambdaArn, null, true, REGION);
+            assertTrue(pendingStored.await(2, TimeUnit.SECONDS), "rotation did not store the pending version");
+            assertEquals(ROTATION_TOKEN, svc.getSecretValue("my-secret", null, "AWSPENDING", REGION).getVersionId());
 
-        // Trigger second rotation while the first one is running and holds AWSPENDING
-        AwsException ex = assertThrows(AwsException.class, () ->
-            svc.rotateSecret("my-secret", "b1b2c3d4-e5f6-7890-abcd-ef1234567890",
-                    lambdaArn, null, true, REGION)
-        );
-        assertEquals("InvalidRequestException", ex.getErrorCode());
-        latch.countDown();
+            AwsException ex = assertThrows(AwsException.class, () -> svc.rotateSecret("my-secret",
+                    "b1b2c3d4-e5f6-7890-abcd-ef1234567890", lambdaArn, null, true, REGION));
+            assertEquals("InvalidRequestException", ex.getErrorCode());
+        } finally {
+            finishRotation.countDown();
+            svc.shutdown();
+        }
     }
 
     // ─── CancelRotateSecret ────────────────────────────────────────────────────
@@ -1236,6 +1304,18 @@ class SecretsManagerServiceTest {
 
         assertFalse(result.secret().isRotationEnabled());
         assertFalse(service.describeSecret("rotating", REGION).isRotationEnabled());
+    }
+
+    @Test
+    void rotationConfiguredIsFalseUntilRotateSecretAndSurvivesCancel() {
+        service.createSecret("rotating", "v1", null, null, null, null, REGION);
+        assertFalse(service.describeSecret("rotating", REGION).isRotationConfigured());
+
+        enableRotation("rotating");
+        assertTrue(service.describeSecret("rotating", REGION).isRotationConfigured());
+
+        service.cancelRotateSecret("rotating", REGION);
+        assertTrue(service.describeSecret("rotating", REGION).isRotationConfigured());
     }
 
     @Test
@@ -1384,7 +1464,7 @@ class SecretsManagerServiceTest {
      */
     private SecretsManagerService serviceWithKms(KmsService kms) {
         return new SecretsManagerService(new InMemoryStorage<>(), 30,
-                new RegionResolver(REGION, "000000000000"), null, new ObjectMapper(), kms);
+                new RegionResolver(REGION, "000000000000"), null, JacksonConfig.jsonMapper(), kms);
     }
 
     private static KmsKey kmsKey(boolean enabled, String state) {
@@ -1752,5 +1832,74 @@ class SecretsManagerServiceTest {
         Secret after = service.describeSecret("staged", REGION);
         assertEquals(List.of("AWSCURRENT"), after.getVersions().get(current).getVersionStages());
         assertEquals(current, after.getCurrentVersionId());
+    }
+
+    @Test
+    void listSecretsAllFilterSplitsValueIntoWords() {
+        service.createSecret("database", "v", null, "production credentials", null, null, REGION);
+        service.createSecret("unrelated", "v", null, "nothing here", null, null, REGION);
+        List<SecretsManagerService.Filter> filters =
+                List.of(new SecretsManagerService.Filter("all", List.of("Database PRODUCTION")));
+
+        List<Secret> found = service.listSecrets(REGION, filters);
+
+        assertEquals(List.of("database"), found.stream().map(Secret::getName).toList());
+    }
+
+    @Test
+    void listSecretsAllFilterMatchesWordPrefixInTagsAndNegates() {
+        service.createSecret("alpha", "v", null, null, null, List.of(new Secret.Tag("Team", "Platform")), REGION);
+        service.createSecret("beta", "v", null, null, null, null, REGION);
+
+        List<Secret> tagged = service.listSecrets(REGION,
+                List.of(new SecretsManagerService.Filter("all", List.of("zzz plat"))));
+        List<Secret> others = service.listSecrets(REGION,
+                List.of(new SecretsManagerService.Filter("all", List.of("!plat zzz"))));
+
+        assertEquals(List.of("alpha"), tagged.stream().map(Secret::getName).toList());
+        assertEquals(List.of("beta"), others.stream().map(Secret::getName).toList());
+    }
+
+    @Test
+    void batchGetSecretValueByFiltersAllFilterSplitsValueIntoWords() {
+        service.createSecret("database", "v1", null, "production credentials", null, null, REGION);
+        service.createSecret("unrelated", "v2", null, "nothing here", null, null, REGION);
+
+        List<SecretsManagerService.BatchSecretValue> found = service.batchGetSecretValueByFilters(
+                List.of(new SecretsManagerService.Filter("all", List.of("database production"))), REGION);
+
+        assertEquals(List.of("database"), found.stream().map(SecretsManagerService.BatchSecretValue::name).toList());
+    }
+
+    @Test
+    void allFilterKeepsANumberFollowedByLettersAsOneWord() {
+        service.createSecret("db2prod", "v1", null, null, null, null, REGION);
+        service.createSecret("prod2db", "v2", null, null, null, null, REGION);
+
+        List<Secret> found = service.listSecrets(REGION,
+                List.of(new SecretsManagerService.Filter("all", List.of("prod"))));
+
+        assertEquals(List.of("prod2db"), found.stream().map(Secret::getName).toList());
+    }
+
+    @Test
+    void allFilterWithEmptyValueMatchesEverySecretAndItsNegationMatchesNone() {
+        service.createSecret("alpha", "v1", null, null, null, null, REGION);
+        service.createSecret("beta", "v2", null, "some description", null, null, REGION);
+
+        List<Secret> listedEmpty = service.listSecrets(REGION,
+                List.of(new SecretsManagerService.Filter("all", List.of(""))));
+        List<Secret> listedNegated = service.listSecrets(REGION,
+                List.of(new SecretsManagerService.Filter("all", List.of("!"))));
+        List<SecretsManagerService.BatchSecretValue> batchEmpty = service.batchGetSecretValueByFilters(
+                List.of(new SecretsManagerService.Filter("all", List.of(""))), REGION);
+        List<SecretsManagerService.BatchSecretValue> batchNegated = service.batchGetSecretValueByFilters(
+                List.of(new SecretsManagerService.Filter("all", List.of("!"))), REGION);
+
+        assertEquals(List.of("alpha", "beta"), listedEmpty.stream().map(Secret::getName).sorted().toList());
+        assertEquals(List.of(), listedNegated.stream().map(Secret::getName).toList());
+        assertEquals(List.of("alpha", "beta"),
+                batchEmpty.stream().map(SecretsManagerService.BatchSecretValue::name).sorted().toList());
+        assertEquals(List.of(), batchNegated.stream().map(SecretsManagerService.BatchSecretValue::name).toList());
     }
 }

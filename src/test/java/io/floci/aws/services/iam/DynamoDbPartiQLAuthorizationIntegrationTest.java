@@ -1,8 +1,6 @@
 package io.floci.aws.services.iam;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.dataformat.cbor.CBORFactory;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.testing.EnforcementFixtures.UserCredentials;
 import io.floci.aws.testing.IamEnforcementProfile;
 import io.floci.aws.testing.PartitionCleanup;
@@ -18,8 +16,11 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.net.URI;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.UUID;
 
@@ -88,6 +89,47 @@ class DynamoDbPartiQLAuthorizationIntegrationTest {
                 .body(containsString("dynamodb:PartiQLSelect"));
     }
 
+    @Test
+    void batchOfSelectsNeedsOnlyPartiQLSelectOnEachStatementsTable() {
+        String table = table();
+        String other = table();
+        String key = user("dynamodb:PartiQLSelect", arn(table));
+        String select = "SELECT * FROM \"" + table + "\" WHERE pk = 'a'";
+        batch(key, select, select).statusCode(200)
+                .body("Responses[0].Item.pk.S", equalTo("a"));
+        batch(key, select, "SELECT * FROM \"" + other + "\" WHERE pk = 'a'").statusCode(400)
+                .body(containsString("AccessDeniedException"))
+                .body(containsString("dynamodb:PartiQLSelect"));
+        batch(key, select, "UPDATE \"" + table + "\" SET data = 'new' WHERE pk = 'a'").statusCode(400)
+                .body(containsString("dynamodb:PartiQLUpdate"));
+    }
+
+    @Test
+    void batchOperationPermissionDoesNotGrantItsStatements() {
+        String table = table();
+        batch(user("dynamodb:BatchExecuteStatement", "*"), "SELECT * FROM \"" + table + "\" WHERE pk = 'a'")
+                .statusCode(400).body(containsString("dynamodb:PartiQLSelect"));
+    }
+
+    @Test
+    void transactionStatementsAreCheckedOnTheirOwnPartiQLActionWithTheEnclosingOperation() {
+        String table = table();
+        String update = "UPDATE \"" + table + "\" SET data = 'new' WHERE pk = 'a'";
+        transaction(user("dynamodb:ExecuteTransaction", "*"), update).statusCode(400)
+                .body(containsString("dynamodb:PartiQLUpdate"));
+
+        String name = "partiql-" + UUID.randomUUID();
+        UserCredentials credentials = createUser(cleanup, endpoint.getPort(), auth("test", "iam"), name);
+        putUserPolicy(endpoint.getPort(), auth("test", "iam"), name, "in-transaction", """
+                {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"dynamodb:PartiQLUpdate",
+                  "Resource":"%s",
+                  "Condition":{"StringEquals":{"dynamodb:EnclosingOperation":"ExecuteTransaction"}}}]}
+                """.formatted(arn(table)));
+        transaction(credentials.accessKeyId(), update).statusCode(200);
+        execute(credentials.accessKeyId(), update).statusCode(400)
+                .body(containsString("dynamodb:PartiQLUpdate"));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"-- only a comment", "/* only a comment */", "SELECT * FROM t /* unterminated"})
     void statementWithNoOperationIsAuthorizedAsExecuteStatement(String statement) {
@@ -113,8 +155,8 @@ class DynamoDbPartiQLAuthorizationIntegrationTest {
             default -> throw new IllegalArgumentException(operation);
         };
         JsonNode denied = binary(user("dynamodb:ExecuteStatement", arn(table)), statement, protocol, 403);
-        assertTrue(denied.path("__type").asText().contains("AccessDeniedException"), denied.toString());
-        assertTrue(denied.path("message").asText().contains("dynamodb:PartiQL" + operation), denied.toString());
+        assertTrue(denied.path("__type").asString().contains("AccessDeniedException"), denied.toString());
+        assertTrue(denied.path("message").asString().contains("dynamodb:PartiQL" + operation), denied.toString());
         binary(user("dynamodb:PartiQL" + operation, arn(table)), statement, protocol, 200);
         binary(user("dynamodb:PartiQL" + operation, arn(table())), statement, protocol, 403);
     }
@@ -133,13 +175,13 @@ class DynamoDbPartiQLAuthorizationIntegrationTest {
                 """.formatted(arn(table)));
         JsonNode denied = binary(credentials.accessKeyId(),
                 "DELETE FROM \"" + table + "\" WHERE pk = 'a'", protocol, 403);
-        assertTrue(denied.path("__type").asText().contains("AccessDeniedException"), denied.toString());
+        assertTrue(denied.path("__type").asString().contains("AccessDeniedException"), denied.toString());
         execute("test", "SELECT * FROM \"" + table + "\"")
                 .statusCode(200).body("Items[0].pk.S", equalTo("a"));
     }
 
     private JsonNode binary(String key, String statement, String protocol, int status) throws Exception {
-        ObjectMapper cbor = new ObjectMapper(new CBORFactory());
+        ObjectMapper cbor = JacksonConfig.cborMapper();
         String path = "route".equals(protocol) ? "/service/DynamoDB_20120810/operation/ExecuteStatement" : "/";
         String contentType = "amz-target".equals(protocol) ? "application/x-amz-cbor-1.1" : "application/cbor";
         RequestSpecification request = given().port(endpoint.getPort())
@@ -184,6 +226,16 @@ class DynamoDbPartiQLAuthorizationIntegrationTest {
 
     private ValidatableResponse execute(String key, String statement) {
         return json(key, "ExecuteStatement", Map.of("Statement", statement));
+    }
+
+    private ValidatableResponse batch(String key, String... statements) {
+        return json(key, "BatchExecuteStatement", Map.of("Statements",
+                Arrays.stream(statements).map(statement -> Map.of("Statement", statement)).toList()));
+    }
+
+    private ValidatableResponse transaction(String key, String... statements) {
+        return json(key, "ExecuteTransaction", Map.of("TransactStatements",
+                Arrays.stream(statements).map(statement -> Map.of("Statement", statement)).toList()));
     }
 
     private ValidatableResponse json(String key, String operation, Object body) {

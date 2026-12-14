@@ -1,6 +1,7 @@
 package io.floci.aws.services.route53resolver;
 
 import io.floci.aws.testing.RestAssuredJsonUtils;
+import io.floci.aws.testing.Route53ResolverRequests;
 import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.path.json.JsonPath;
 import io.restassured.path.xml.XmlPath;
@@ -15,15 +16,16 @@ import java.util.HashSet;
 import java.util.List;
 
 import static io.floci.aws.testing.Ec2Requests.ec2;
-import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasItems;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.startsWith;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -37,7 +39,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @QuarkusTest
 class Route53ResolverIntegrationTest {
 
-    private static final String CONTENT_TYPE = "application/x-amz-json-1.1";
     private static final String AUTH_HEADER =
             "AWS4-HMAC-SHA256 Credential=AKID/20260101/us-east-1/route53resolver/aws4_request";
 
@@ -48,14 +49,7 @@ class Route53ResolverIntegrationTest {
 
     @Test
     void listFirewallDomainLists_returnsAwsManagedLists() {
-        given()
-            .contentType(CONTENT_TYPE)
-            .header("X-Amz-Target", "Route53Resolver.ListFirewallDomainLists")
-            .header("Authorization", AUTH_HEADER)
-            .body("{}")
-        .when()
-            .post("/")
-        .then()
+        Route53ResolverRequests.call("ListFirewallDomainLists", "{}", AUTH_HEADER)
             .statusCode(200)
             .body("FirewallDomainLists.Name", hasItems(
                     "AWSManagedDomainsAggregateThreatList",
@@ -67,40 +61,216 @@ class Route53ResolverIntegrationTest {
 
     @Test
     void listFirewallDomainLists_idsAreStableAcrossCalls() {
-        String firstId = given()
-            .contentType(CONTENT_TYPE)
-            .header("X-Amz-Target", "Route53Resolver.ListFirewallDomainLists")
-            .header("Authorization", AUTH_HEADER)
-            .body("{}")
-        .when()
-            .post("/")
-        .then()
+        String firstId = Route53ResolverRequests.call("ListFirewallDomainLists", "{}", AUTH_HEADER)
             .statusCode(200)
             .extract().path("FirewallDomainLists[0].Id");
 
-        given()
-            .contentType(CONTENT_TYPE)
-            .header("X-Amz-Target", "Route53Resolver.ListFirewallDomainLists")
-            .header("Authorization", AUTH_HEADER)
-            .body("{}")
-        .when()
-            .post("/")
-        .then()
+        Route53ResolverRequests.call("ListFirewallDomainLists", "{}", AUTH_HEADER)
             .statusCode(200)
             .body("FirewallDomainLists[0].Id", equalTo(firstId));
     }
 
     @Test
     void unknownOperation_returns400() {
-        given()
-            .contentType(CONTENT_TYPE)
-            .header("X-Amz-Target", "Route53Resolver.DoesNotExist")
-            .header("Authorization", AUTH_HEADER)
-            .body("{}")
-        .when()
-            .post("/")
-        .then()
+        Route53ResolverRequests.call("DoesNotExist", "{}", AUTH_HEADER)
             .statusCode(400);
+    }
+
+    @Test
+    void updateResolverDnssecConfig_createsVpcConfiguration() {
+        String vpc = ec2Ok("CreateVpc", "CidrBlock", "10.82.0.0/16")
+                .extract().path("CreateVpcResponse.vpc.vpcId");
+        try {
+            String id = resolver("GetResolverDnssecConfig", "{\"ResourceId\":\"" + vpc + "\"}")
+                    .statusCode(200)
+                    .body("ResolverDNSSECConfig.ResourceId", equalTo(vpc))
+                    .body("ResolverDNSSECConfig.OwnerId", notNullValue())
+                    .body("ResolverDNSSECConfig.ValidationStatus", equalTo("DISABLED"))
+                    .extract().path("ResolverDNSSECConfig.Id");
+            assertTrue(id.startsWith("rdsc-"));
+            resolver("GetResolverDnssecConfig", "{\"ResourceId\":\"" + vpc + "\"}")
+                    .statusCode(200).body("ResolverDNSSECConfig.Id", equalTo(id));
+
+            resolver("UpdateResolverDnssecConfig", "{\"ResourceId\":\"" + vpc
+                    + "\",\"Validation\":\"ENABLE\"}")
+                .statusCode(200)
+                .body("ResolverDNSSECConfig.Id", equalTo(id))
+                .body("ResolverDNSSECConfig.ResourceId", equalTo(vpc))
+                .body("ResolverDNSSECConfig.OwnerId", notNullValue())
+                .body("ResolverDNSSECConfig.ValidationStatus", equalTo("ENABLED"));
+
+            resolver("GetResolverDnssecConfig", "{\"ResourceId\":\"" + vpc + "\"}")
+                    .statusCode(200).body("ResolverDNSSECConfig.Id", equalTo(id));
+            resolver("UpdateResolverDnssecConfig", "{\"ResourceId\":\"" + vpc
+                    + "\",\"Validation\":\"USE_LOCAL_RESOURCE_SETTING\"}")
+                    .statusCode(200)
+                    .body("ResolverDNSSECConfig.Id", equalTo(id))
+                    .body("ResolverDNSSECConfig.ValidationStatus", equalTo("USE_LOCAL_RESOURCE_SETTING"));
+            resolver("GetResolverDnssecConfig", "{\"ResourceId\":\"" + vpc + "\"}")
+                    .statusCode(200).body("ResolverDNSSECConfig.ValidationStatus",
+                            equalTo("USE_LOCAL_RESOURCE_SETTING"));
+            resolver("UpdateResolverDnssecConfig", "{\"ResourceId\":\"" + vpc
+                    + "\",\"Validation\":\"DISABLE\"}")
+                    .statusCode(200)
+                    .body("ResolverDNSSECConfig.Id", equalTo(id))
+                    .body("ResolverDNSSECConfig.ValidationStatus", equalTo("DISABLED"));
+            resolver("GetResolverDnssecConfig", "{\"ResourceId\":\"" + vpc + "\"}")
+                    .statusCode(200).body("ResolverDNSSECConfig.ValidationStatus", equalTo("DISABLED"));
+            resolver("GetResolverDnssecConfig", "{\"ResourceId\":\"" + vpc + "\"}",
+                    AUTH_HEADER.replace("us-east-1", "us-west-2")).statusCode(400)
+                    .body("__type", equalTo("AccessDeniedException"));
+            resolver("GetResolverDnssecConfig", "{\"ResourceId\":\"" + vpc + "\"}",
+                    AUTH_HEADER.replace("AKID", "000000000077")).statusCode(400)
+                    .body("__type", equalTo("AccessDeniedException"));
+        } finally {
+            ec2Ok("DeleteVpc", "VpcId", vpc);
+        }
+        resolver("GetResolverDnssecConfig", "{\"ResourceId\":\"" + vpc + "\"}")
+                .statusCode(400).body("__type", equalTo("AccessDeniedException"));
+        resolver("UpdateResolverDnssecConfig", "{\"ResourceId\":\"" + vpc
+                + "\",\"Validation\":\"ENABLE\"}")
+                .statusCode(400).body("__type", equalTo("AccessDeniedException"));
+    }
+
+    @Test
+    void updateResolverDnssecConfig_requiresExistingVpcAndValidValidation() {
+        resolver("UpdateResolverDnssecConfig", "{\"ResourceId\":\"vpc-missing\",\"Validation\":\"ENABLE\"}")
+                .statusCode(400).body("__type", equalTo("AccessDeniedException"));
+        resolver("UpdateResolverDnssecConfig", "{\"ResourceId\":\"vpc-missing\",\"Validation\":\"INVALID\"}")
+                .statusCode(400).body("__type", equalTo("InvalidParameterException"));
+        resolver("GetResolverDnssecConfig", "{\"ResourceId\":\"vpc-missing\"}")
+                .statusCode(400).body("__type", equalTo("AccessDeniedException"));
+    }
+
+    // ── GetFirewallConfig ─────────────────────────────────────────────────────
+    //
+    // Every VPC has a DNS Firewall configuration before anyone creates one: AWS models no create
+    // for it, so the failure mode simply reads as its default until UpdateFirewallConfig, which is
+    // not modelled here, would change it.
+
+    @Test
+    void getFirewallConfig_returnsTheDefaultConfigurationForAVpc() {
+        String vpc = ec2Ok("CreateVpc", "CidrBlock", "10.84.0.0/16")
+                .extract().path("CreateVpcResponse.vpc.vpcId");
+        try {
+            String id = resolver("GetFirewallConfig", "{\"ResourceId\":\"" + vpc + "\"}")
+                    .statusCode(200)
+                    .body("FirewallConfig.ResourceId", equalTo(vpc))
+                    .body("FirewallConfig.OwnerId", notNullValue())
+                    .body("FirewallConfig.FirewallFailOpen", equalTo("DISABLED"))
+                    .extract().path("FirewallConfig.Id");
+            assertTrue(id.startsWith("rslvr-fc-"));
+            resolver("GetFirewallConfig", "{\"ResourceId\":\"" + vpc + "\"}")
+                    .statusCode(200).body("FirewallConfig.Id", equalTo(id));
+            resolver("GetFirewallConfig", "{\"ResourceId\":\"" + vpc + "\"}",
+                    AUTH_HEADER.replace("us-east-1", "us-west-2")).statusCode(400)
+                    .body("__type", equalTo("ResourceNotFoundException"));
+        } finally {
+            ec2Ok("DeleteVpc", "VpcId", vpc);
+        }
+        resolver("GetFirewallConfig", "{\"ResourceId\":\"" + vpc + "\"}")
+                .statusCode(400).body("__type", equalTo("ResourceNotFoundException"));
+    }
+
+    @Test
+    void getFirewallConfig_rejectsAMissingResourceIdAndAnUnknownVpc() {
+        resolver("GetFirewallConfig", "{}")
+                .statusCode(400).body("__type", equalTo("ValidationException"));
+        resolver("GetFirewallConfig", "{\"ResourceId\":\"  \"}")
+                .statusCode(400).body("__type", equalTo("ValidationException"));
+        resolver("GetFirewallConfig", "{\"ResourceId\":\"vpc-missing\"}")
+                .statusCode(400).body("__type", equalTo("ResourceNotFoundException"));
+    }
+
+    @Test
+    void getFirewallConfig_idsDifferPerVpc() {
+        String first = ec2Ok("CreateVpc", "CidrBlock", "10.85.0.0/16")
+                .extract().path("CreateVpcResponse.vpc.vpcId");
+        String second = ec2Ok("CreateVpc", "CidrBlock", "10.86.0.0/16")
+                .extract().path("CreateVpcResponse.vpc.vpcId");
+        try {
+            String firstId = resolver("GetFirewallConfig", "{\"ResourceId\":\"" + first + "\"}")
+                    .statusCode(200).extract().path("FirewallConfig.Id");
+            String secondId = resolver("GetFirewallConfig", "{\"ResourceId\":\"" + second + "\"}")
+                    .statusCode(200).extract().path("FirewallConfig.Id");
+            assertNotEquals(firstId, secondId, "each VPC gets its own firewall configuration id");
+        } finally {
+            ec2Ok("DeleteVpc", "VpcId", first);
+            ec2Ok("DeleteVpc", "VpcId", second);
+        }
+    }
+
+    @Test
+    void listResolverDnssecConfigs_listsTheUpdatedConfiguration() {
+        String vpc = ec2Ok("CreateVpc", "CidrBlock", "10.82.0.0/16")
+                .extract().path("CreateVpcResponse.vpc.vpcId");
+        try {
+            resolver("UpdateResolverDnssecConfig", "{\"ResourceId\":\"" + vpc
+                    + "\",\"Validation\":\"ENABLE\"}").statusCode(200);
+            String id = resolver("GetResolverDnssecConfig", "{\"ResourceId\":\"" + vpc + "\"}")
+                    .statusCode(200).extract().path("ResolverDNSSECConfig.Id");
+
+            resolver("ListResolverDnssecConfigs", "{}")
+                .statusCode(200)
+                .body("ResolverDnssecConfigs.ResourceId", hasItems(vpc))
+                .body("ResolverDnssecConfigs.findAll { it.ResourceId == '%s' }"
+                        .formatted(vpc) + "[0].Id", equalTo(id))
+                .body("ResolverDnssecConfigs.findAll { it.ResourceId == '%s' }"
+                        .formatted(vpc) + "[0].OwnerId", notNullValue())
+                .body("ResolverDnssecConfigs.findAll { it.ResourceId == '%s' }"
+                        .formatted(vpc) + "[0].ValidationStatus", equalTo("ENABLED"));
+
+            dnssecConfigsOf(vpc)
+                .body("ResolverDnssecConfigs.size()", equalTo(1))
+                .body("ResolverDnssecConfigs[0].ResourceId", equalTo(vpc));
+
+            String nextToken = resolver("ListResolverDnssecConfigs", "{\"MaxResults\":1}")
+                    .statusCode(200)
+                    .body("ResolverDnssecConfigs.size()", lessThanOrEqualTo(1))
+                    .extract().path("NextToken");
+            if (nextToken != null) {
+                resolver("ListResolverDnssecConfigs", "{\"NextToken\":\"" + nextToken + "\"}")
+                        .statusCode(200);
+            }
+            resolver("ListResolverDnssecConfigs", "{\"NextToken\":\"no-such-token\"}")
+                    .statusCode(400).body("__type", equalTo("InvalidNextTokenException"));
+        } finally {
+            ec2Ok("DeleteVpc", "VpcId", vpc);
+        }
+    }
+
+    @Test
+    void listResolverDnssecConfigs_leavesOutDisabledConfigs() {
+        String vpc = ec2Ok("CreateVpc", "CidrBlock", "10.83.0.0/16")
+                .extract().path("CreateVpcResponse.vpc.vpcId");
+        try {
+            resolver("GetResolverDnssecConfig", "{\"ResourceId\":\"" + vpc + "\"}")
+                    .statusCode(200).body("ResolverDNSSECConfig.ValidationStatus", equalTo("DISABLED"));
+            dnssecConfigsOf(vpc).body("ResolverDnssecConfigs.size()", equalTo(0));
+
+            resolver("UpdateResolverDnssecConfig", "{\"ResourceId\":\"" + vpc
+                    + "\",\"Validation\":\"ENABLE\"}").statusCode(200);
+            dnssecConfigsOf(vpc).body("ResolverDnssecConfigs.size()", equalTo(1));
+
+            resolver("UpdateResolverDnssecConfig", "{\"ResourceId\":\"" + vpc
+                    + "\",\"Validation\":\"DISABLE\"}").statusCode(200);
+            dnssecConfigsOf(vpc).body("ResolverDnssecConfigs.size()", equalTo(0));
+        } finally {
+            ec2Ok("DeleteVpc", "VpcId", vpc);
+        }
+    }
+
+    private static ValidatableResponse dnssecConfigsOf(String vpc) {
+        return resolver("ListResolverDnssecConfigs", "{\"Filters\":[{\"Name\":\"ResourceId\","
+                + "\"Values\":[\"" + vpc + "\"]}]}").statusCode(200);
+    }
+
+    private static ValidatableResponse resolver(String action, String body) {
+        return resolver(action, body, AUTH_HEADER);
+    }
+
+    private static ValidatableResponse resolver(String action, String body, String authorization) {
+        return Route53ResolverRequests.call(action, body, authorization);
     }
 
     // ── CreateResolverEndpoint: the request member is IpAddresses ──────────────
@@ -113,14 +283,8 @@ class Route53ResolverIntegrationTest {
 
     @Test
     void createResolverEndpoint_acceptsTheAwsIpAddressesMember() {
-        given()
-            .contentType(CONTENT_TYPE)
-            .header("X-Amz-Target", "Route53Resolver.CreateResolverEndpoint")
-            .header("Authorization", AUTH_HEADER)
-            .body(endpointBody("IpAddresses", "aws-member-1", 2))
-        .when()
-            .post("/")
-        .then()
+        Route53ResolverRequests.call("CreateResolverEndpoint", endpointBody("IpAddresses", "aws-member-1", 2),
+                AUTH_HEADER)
             .statusCode(200)
             .body("ResolverEndpoint.Id", startsWith("rslvr-in-"))
             .body("ResolverEndpoint.Direction", equalTo("INBOUND"))
@@ -129,14 +293,8 @@ class Route53ResolverIntegrationTest {
 
     @Test
     void createResolverEndpoint_stillAcceptsTheLegacyMember() {
-        given()
-            .contentType(CONTENT_TYPE)
-            .header("X-Amz-Target", "Route53Resolver.CreateResolverEndpoint")
-            .header("Authorization", AUTH_HEADER)
-            .body(endpointBody("IpAddressRequests", "legacy-member-1", 2))
-        .when()
-            .post("/")
-        .then()
+        Route53ResolverRequests.call("CreateResolverEndpoint", endpointBody("IpAddressRequests", "legacy-member-1", 2),
+                AUTH_HEADER)
             .statusCode(200)
             .body("ResolverEndpoint.IpAddressCount", equalTo(2));
     }
@@ -146,21 +304,11 @@ class Route53ResolverIntegrationTest {
         // A caller that created an endpoint with the old name and retries with the AWS
         // one is sending the same request. The idempotency check compares contents, so
         // it must not read the rename as a conflict.
-        given()
-            .contentType(CONTENT_TYPE)
-            .header("X-Amz-Target", "Route53Resolver.CreateResolverEndpoint")
-            .header("Authorization", AUTH_HEADER)
-            .body(endpointBody("IpAddressRequests", "replay-across-names", 2))
-        .when().post("/").then().statusCode(200);
+        Route53ResolverRequests.call("CreateResolverEndpoint", endpointBody("IpAddressRequests", "replay-across-names", 2),
+                AUTH_HEADER).statusCode(200);
 
-        given()
-            .contentType(CONTENT_TYPE)
-            .header("X-Amz-Target", "Route53Resolver.CreateResolverEndpoint")
-            .header("Authorization", AUTH_HEADER)
-            .body(endpointBody("IpAddresses", "replay-across-names", 2))
-        .when()
-            .post("/")
-        .then()
+        Route53ResolverRequests.call("CreateResolverEndpoint", endpointBody("IpAddresses", "replay-across-names", 2),
+                AUTH_HEADER)
             .statusCode(200)
             .body("ResolverEndpoint.IpAddressCount", equalTo(2));
     }
@@ -169,15 +317,9 @@ class Route53ResolverIntegrationTest {
     void createResolverEndpoint_withoutAddressesNamesTheAwsMember() {
         // The message is the only hint a caller gets about which member to send, so it
         // must name the one AWS documents rather than the emulator's internal spelling.
-        given()
-            .contentType(CONTENT_TYPE)
-            .header("X-Amz-Target", "Route53Resolver.CreateResolverEndpoint")
-            .header("Authorization", AUTH_HEADER)
-            .body("{\"Name\":\"ep\",\"Direction\":\"INBOUND\","
-                + "\"CreatorRequestId\":\"no-addresses\",\"SecurityGroupIds\":[\"sg-abc123\"]}")
-        .when()
-            .post("/")
-        .then()
+        Route53ResolverRequests.call("CreateResolverEndpoint",
+                "{\"Name\":\"ep\",\"Direction\":\"INBOUND\","
+                        + "\"CreatorRequestId\":\"no-addresses\",\"SecurityGroupIds\":[\"sg-abc123\"]}", AUTH_HEADER)
             .statusCode(400)
             .body("message", equalTo("IpAddresses is required"));
     }
@@ -200,9 +342,8 @@ class Route53ResolverIntegrationTest {
                 + "\"],\"IpAddresses\":[{\"SubnetId\":\"" + subA + "\"},{\"SubnetId\":\"" + subA
                 + "\",\"Ip\":\"10.77.1.40\"},{\"SubnetId\":\"" + subB + "\",\"Ip\":null}]}");
 
-        given().contentType(CONTENT_TYPE).header("X-Amz-Target", "Route53Resolver.GetResolverEndpoint")
-                .header("Authorization", AUTH_HEADER).body("{\"ResolverEndpointId\":\"" + id + "\"}")
-                .when().post("/").then().statusCode(200).body("ResolverEndpoint.HostVPCId", equalTo(vpc));
+        Route53ResolverRequests.call("GetResolverEndpoint", "{\"ResolverEndpointId\":\"" + id + "\"}", AUTH_HEADER)
+                .statusCode(200).body("ResolverEndpoint.HostVPCId", equalTo(vpc));
         JsonPath listed = JsonPath.from(listIpAddresses(id));
         for (String subnet : List.of(subA, subB)) {
             XmlPath enis = describeInterfaces(subnet);
@@ -241,19 +382,15 @@ class Route53ResolverIntegrationTest {
                 + "\"],\"IpAddresses\":[{\"SubnetId\":\"" + sub + "\",\"Ip\":\"10.78.1.30\"},{\"SubnetId\":\""
                 + sub + "\",\"Ip\":\"10.78.1.20\"}]}";
 
-        given().contentType(CONTENT_TYPE).header("X-Amz-Target", "Route53Resolver.CreateResolverEndpoint")
-                .header("Authorization", AUTH_HEADER).body(second)
-                .when().post("/").then().statusCode(400).body("__type", equalTo("InvalidRequestException"));
+        Route53ResolverRequests.call("CreateResolverEndpoint", second, AUTH_HEADER)
+                .statusCode(400).body("__type", equalTo("InvalidRequestException"));
         assertEquals(2, describeInterfaces(sub).getList(ENI_ITEMS + ".networkInterfaceId").size(),
                 "a refused endpoint must leave no interface behind");
-        given().contentType(CONTENT_TYPE).header("X-Amz-Target", "Route53Resolver.ListResolverEndpoints")
-                .header("Authorization", AUTH_HEADER).body("{}")
-                .when().post("/").then().statusCode(200)
+        Route53ResolverRequests.call("ListResolverEndpoints", "{}", AUTH_HEADER).statusCode(200)
                 .body("ResolverEndpoints.findAll { it.Name == 'ep-taken-2' }.size()", equalTo(0));
 
-        given().contentType(CONTENT_TYPE).header("X-Amz-Target", "Route53Resolver.DeleteResolverEndpoint")
-                .header("Authorization", AUTH_HEADER).body("{\"ResolverEndpointId\":\"" + first + "\"}")
-                .when().post("/").then().statusCode(200);
+        Route53ResolverRequests.call("DeleteResolverEndpoint", "{\"ResolverEndpointId\":\"" + first + "\"}", AUTH_HEADER)
+                .statusCode(200);
         assertTrue(describeInterfaces(sub).getList(ENI_ITEMS + ".networkInterfaceId").isEmpty(),
                 "deleting the endpoint deletes its interfaces");
         String again = createEndpoint(second);
@@ -279,9 +416,8 @@ class Route53ResolverIntegrationTest {
             String id = createEndpoint("{\"Name\":\"ep-order\",\"Direction\":\"INBOUND\",\"SecurityGroupIds\":[\""
                     + sg + "\"],\"IpAddresses\":[" + auto + ",{\"SubnetId\":\"" + sub + "\",\"Ip\":\"" + next + "\"}]}");
             assertTrue(JsonPath.from(listIpAddresses(id)).getList("IpAddresses.Ip").contains(next), auto);
-            given().contentType(CONTENT_TYPE).header("X-Amz-Target", "Route53Resolver.DeleteResolverEndpoint")
-                    .header("Authorization", AUTH_HEADER).body("{\"ResolverEndpointId\":\"" + id + "\"}")
-                    .when().post("/").then().statusCode(200);
+            Route53ResolverRequests.call("DeleteResolverEndpoint", "{\"ResolverEndpointId\":\"" + id + "\"}", AUTH_HEADER)
+                    .statusCode(200);
         }
     }
 
@@ -293,15 +429,12 @@ class Route53ResolverIntegrationTest {
                 .extract().path("CreateSubnetResponse.subnet.subnetId");
         String sg = securityGroup(vpc, "ep-exhausted");
         String requests = String.join(",", Collections.nCopies(12, "{\"SubnetId\":\"" + sub + "\"}"));
-        given().contentType(CONTENT_TYPE).header("X-Amz-Target", "Route53Resolver.CreateResolverEndpoint")
-                .header("Authorization", AUTH_HEADER)
-                .body("{\"Name\":\"ep-exhausted\",\"Direction\":\"INBOUND\",\"SecurityGroupIds\":[\"" + sg + "\"],"
-                        + "\"IpAddresses\":[" + requests + "]}")
-                .when().post("/").then().statusCode(400).body("__type", equalTo("InvalidRequestException"));
+        Route53ResolverRequests.call("CreateResolverEndpoint",
+                "{\"Name\":\"ep-exhausted\",\"Direction\":\"INBOUND\",\"SecurityGroupIds\":[\"" + sg + "\"],"
+                        + "\"IpAddresses\":[" + requests + "]}", AUTH_HEADER)
+                .statusCode(400).body("__type", equalTo("InvalidRequestException"));
         assertTrue(describeInterfaces(sub).getList(ENI_ITEMS + ".networkInterfaceId").isEmpty());
-        given().contentType(CONTENT_TYPE).header("X-Amz-Target", "Route53Resolver.ListResolverEndpoints")
-                .header("Authorization", AUTH_HEADER).body("{}")
-                .when().post("/").then().statusCode(200)
+        Route53ResolverRequests.call("ListResolverEndpoints", "{}", AUTH_HEADER).statusCode(200)
                 .body("ResolverEndpoints.findAll { it.Name == 'ep-exhausted' }.size()", equalTo(0));
     }
 
@@ -318,9 +451,8 @@ class Route53ResolverIntegrationTest {
     }
 
     private static String createEndpoint(String body) {
-        return given().contentType(CONTENT_TYPE).header("X-Amz-Target", "Route53Resolver.CreateResolverEndpoint")
-                .header("Authorization", AUTH_HEADER).body(body)
-                .when().post("/").then().statusCode(200).extract().path("ResolverEndpoint.Id");
+        return Route53ResolverRequests.call("CreateResolverEndpoint", body, AUTH_HEADER)
+                .statusCode(200).extract().path("ResolverEndpoint.Id");
     }
 
     /** An EC2 Query call through {@link io.floci.aws.testing.Ec2Requests}, expecting 200. */
@@ -333,42 +465,24 @@ class Route53ResolverIntegrationTest {
     }
 
     private static String listIpAddresses(String endpointId) {
-        return given()
-            .contentType(CONTENT_TYPE)
-            .header("X-Amz-Target", "Route53Resolver.ListResolverEndpointIpAddresses")
-            .header("Authorization", AUTH_HEADER)
-            .body("{\"ResolverEndpointId\":\"" + endpointId + "\"}")
-        .when()
-            .post("/")
-        .then()
+        return Route53ResolverRequests.call("ListResolverEndpointIpAddresses",
+                "{\"ResolverEndpointId\":\"" + endpointId + "\"}", AUTH_HEADER)
             .statusCode(200)
             .extract().asString();
     }
 
     @Test
     void listResolverEndpointIpAddresses_returnsTheAddressesTheEndpointWasCreatedWith() {
-        String endpointId = given()
-            .contentType(CONTENT_TYPE)
-            .header("X-Amz-Target", "Route53Resolver.CreateResolverEndpoint")
-            .header("Authorization", AUTH_HEADER)
-            .body("{\"Name\":\"ep-ips\",\"Direction\":\"OUTBOUND\",\"CreatorRequestId\":\"list-ips-1\","
-                + "\"SecurityGroupIds\":[\"sg-abc123\"],"
-                + "\"IpAddresses\":[{\"SubnetId\":\"subnet-aaa\",\"Ip\":\"10.0.1.10\"},"
-                + "{\"SubnetId\":\"subnet-bbb\"}]}")
-        .when()
-            .post("/")
-        .then()
+        String endpointId = Route53ResolverRequests.call("CreateResolverEndpoint",
+                "{\"Name\":\"ep-ips\",\"Direction\":\"OUTBOUND\",\"CreatorRequestId\":\"list-ips-1\","
+                        + "\"SecurityGroupIds\":[\"sg-abc123\"],"
+                        + "\"IpAddresses\":[{\"SubnetId\":\"subnet-aaa\",\"Ip\":\"10.0.1.10\"},"
+                        + "{\"SubnetId\":\"subnet-bbb\"}]}", AUTH_HEADER)
             .statusCode(200)
             .extract().path("ResolverEndpoint.Id");
 
-        given()
-            .contentType(CONTENT_TYPE)
-            .header("X-Amz-Target", "Route53Resolver.ListResolverEndpointIpAddresses")
-            .header("Authorization", AUTH_HEADER)
-            .body("{\"ResolverEndpointId\":\"" + endpointId + "\"}")
-        .when()
-            .post("/")
-        .then()
+        Route53ResolverRequests.call("ListResolverEndpointIpAddresses",
+                "{\"ResolverEndpointId\":\"" + endpointId + "\"}", AUTH_HEADER)
             .statusCode(200)
             .body("IpAddresses.size()", equalTo(2))
             .body("IpAddresses.SubnetId", containsInAnyOrder("subnet-aaa", "subnet-bbb"))
@@ -387,16 +501,10 @@ class Route53ResolverIntegrationTest {
         // Two addresses in one subnet, both left for AWS to pick, is a valid request: the
         // model's IpAddressesRequest is a plain list with no uniqueness constraint. Each is a
         // separate address, so each needs its own IpId.
-        String endpointId = given()
-            .contentType(CONTENT_TYPE)
-            .header("X-Amz-Target", "Route53Resolver.CreateResolverEndpoint")
-            .header("Authorization", AUTH_HEADER)
-            .body("{\"Name\":\"ep-dup-ips\",\"Direction\":\"INBOUND\",\"CreatorRequestId\":\"list-ips-dup\","
-                + "\"SecurityGroupIds\":[\"sg-abc123\"],"
-                + "\"IpAddresses\":[{\"SubnetId\":\"subnet-aaa\"},{\"SubnetId\":\"subnet-aaa\"}]}")
-        .when()
-            .post("/")
-        .then()
+        String endpointId = Route53ResolverRequests.call("CreateResolverEndpoint",
+                "{\"Name\":\"ep-dup-ips\",\"Direction\":\"INBOUND\",\"CreatorRequestId\":\"list-ips-dup\","
+                        + "\"SecurityGroupIds\":[\"sg-abc123\"],"
+                        + "\"IpAddresses\":[{\"SubnetId\":\"subnet-aaa\"},{\"SubnetId\":\"subnet-aaa\"}]}", AUTH_HEADER)
             .statusCode(200)
             .extract().path("ResolverEndpoint.Id");
 
@@ -409,14 +517,8 @@ class Route53ResolverIntegrationTest {
 
     @Test
     void listResolverEndpointIpAddresses_unknownEndpoint_returnsResourceNotFound() {
-        given()
-            .contentType(CONTENT_TYPE)
-            .header("X-Amz-Target", "Route53Resolver.ListResolverEndpointIpAddresses")
-            .header("Authorization", AUTH_HEADER)
-            .body("{\"ResolverEndpointId\":\"rslvr-in-doesnotexist\"}")
-        .when()
-            .post("/")
-        .then()
+        Route53ResolverRequests.call("ListResolverEndpointIpAddresses",
+                "{\"ResolverEndpointId\":\"rslvr-in-doesnotexist\"}", AUTH_HEADER)
             .statusCode(400)
             .body("__type", equalTo("ResourceNotFoundException"));
     }
@@ -430,14 +532,8 @@ class Route53ResolverIntegrationTest {
 
     @Test
     void createResolverEndpoint_singleAddress_returnsInvalidParameters() {
-        given()
-            .contentType(CONTENT_TYPE)
-            .header("X-Amz-Target", "Route53Resolver.CreateResolverEndpoint")
-            .header("Authorization", AUTH_HEADER)
-            .body(endpointBody("IpAddresses", "single-address", 1))
-        .when()
-            .post("/")
-        .then()
+        Route53ResolverRequests.call("CreateResolverEndpoint", endpointBody("IpAddresses", "single-address", 1),
+                AUTH_HEADER)
             .statusCode(400)
             .body("__type", equalTo("InvalidParameterException"))
             .body("message", equalTo("IpAddresses must contain at least two IP addresses."));
@@ -445,14 +541,8 @@ class Route53ResolverIntegrationTest {
 
     @Test
     void createResolverEndpoint_twentyOneAddresses_returnsInvalidParameters() {
-        given()
-            .contentType(CONTENT_TYPE)
-            .header("X-Amz-Target", "Route53Resolver.CreateResolverEndpoint")
-            .header("Authorization", AUTH_HEADER)
-            .body(endpointBody("IpAddresses", "too-many-addresses", 21))
-        .when()
-            .post("/")
-        .then()
+        Route53ResolverRequests.call("CreateResolverEndpoint", endpointBody("IpAddresses", "too-many-addresses", 21),
+                AUTH_HEADER)
             .statusCode(400)
             .body("__type", equalTo("InvalidParameterException"))
             .body("message", equalTo("IpAddresses must contain at most twenty IP addresses."));
@@ -460,38 +550,19 @@ class Route53ResolverIntegrationTest {
 
     @Test
     void createResolverEndpoint_twoAddresses_succeeds() {
-        given()
-            .contentType(CONTENT_TYPE)
-            .header("X-Amz-Target", "Route53Resolver.CreateResolverEndpoint")
-            .header("Authorization", AUTH_HEADER)
-            .body(endpointBody("IpAddresses", "two-addresses", 2))
-        .when()
-            .post("/")
-        .then()
+        Route53ResolverRequests.call("CreateResolverEndpoint", endpointBody("IpAddresses", "two-addresses", 2),
+                AUTH_HEADER)
             .statusCode(200)
             .body("ResolverEndpoint.IpAddressCount", equalTo(2));
     }
 
     @Test
     void createResolverEndpoint_singleAddress_createsNoEndpoint() {
-        given()
-            .contentType(CONTENT_TYPE)
-            .header("X-Amz-Target", "Route53Resolver.CreateResolverEndpoint")
-            .header("Authorization", AUTH_HEADER)
-            .body(endpointBody("IpAddresses", "rejected-endpoint", 1))
-        .when()
-            .post("/")
-        .then()
+        Route53ResolverRequests.call("CreateResolverEndpoint", endpointBody("IpAddresses", "rejected-endpoint", 1),
+                AUTH_HEADER)
             .statusCode(400);
 
-        given()
-            .contentType(CONTENT_TYPE)
-            .header("X-Amz-Target", "Route53Resolver.ListResolverEndpoints")
-            .header("Authorization", AUTH_HEADER)
-            .body("{}")
-        .when()
-            .post("/")
-        .then()
+        Route53ResolverRequests.call("ListResolverEndpoints", "{}", AUTH_HEADER)
             .statusCode(200)
             .body("ResolverEndpoints.findAll { it.Name == 'ep-rejected-endpoint' }.size()",
                     equalTo(0));

@@ -1,6 +1,6 @@
 package io.floci.aws.services.iam;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.services.iam.IamPolicyEvaluator.Decision;
 import io.floci.aws.services.iam.IamPolicyEvaluator.ResourcePolicyDecision;
 import io.floci.aws.services.iam.model.CallerContext;
@@ -20,7 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class IamStatementEffectTest {
 
-    private final IamPolicyEvaluator evaluator = new IamPolicyEvaluator(new ObjectMapper());
+    private final IamPolicyEvaluator evaluator = new IamPolicyEvaluator(JacksonConfig.jsonMapper());
 
     private static String identityStatement(String effectElement) {
         return "{\"Version\":\"2012-10-17\",\"Statement\":[{" + effectElement
@@ -101,5 +101,40 @@ class IamStatementEffectTest {
                 List.of(List.of(identityStatement("\"Effect\":\"Allow\","))));
 
         assertEquals(List.of("s3"), reachable);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"allow", "ALLOW", "aLLoW"})
+    void anAllowSpelledInAnotherCaseStatesNothing(String effect) {
+        // IAM User Guide, "AWS JSON policy elements: Effect": "The Effect value is case
+        // sensitive". The write validator of this package compares the word as written too, so a
+        // document carrying another spelling was never stored through a write here.
+        String document = identityStatement("\"Effect\":\"" + effect + "\",");
+
+        assertEquals(Decision.DENY, evaluator.evaluate(
+                CallerContext.of(List.of(document)), null, "s3:GetObject", "arn:aws:s3:::b/k", null));
+        assertTrue(evaluator.servicesGrantedBy(List.of(document)).isEmpty());
+        assertTrue(evaluator.servicesAllowedByScpLevels(List.of(List.of(document))).isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"deny", "DENY", "dENy"})
+    void aDenySpelledInAnotherCaseOverridesNothing(String effect) {
+        String document = "{\"Version\":\"2012-10-17\",\"Statement\":["
+                + "{\"Effect\":\"Allow\",\"Action\":\"s3:*\",\"Resource\":\"*\"},"
+                + "{\"Effect\":\"" + effect + "\",\"Action\":\"s3:*\",\"Resource\":\"*\"}]}";
+
+        assertEquals(Decision.ALLOW, evaluator.evaluate(
+                CallerContext.of(List.of(document)), null, "s3:GetObject", "arn:aws:s3:::b/k", null));
+    }
+
+    @Test
+    void aResourcePolicyStatementIsHeldToTheSameTwoSpellings() {
+        String bucketPolicy = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"allow\","
+                + "\"Principal\":\"*\",\"Action\":\"s3:*\",\"Resource\":\"*\"}]}";
+
+        assertEquals(ResourcePolicyDecision.NEUTRAL, evaluator.evaluateResourcePolicy(
+                List.of(bucketPolicy), "arn:aws:iam::123456789012:user/alice", "s3:GetObject",
+                "arn:aws:s3:::b/k", null));
     }
 }

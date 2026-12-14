@@ -1,15 +1,16 @@
 package io.floci.aws.services.codeartifact;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.services.codeartifact.model.CodeArtifactRepository;
 import io.floci.aws.services.codeartifact.model.ExternalConnection;
 import io.floci.aws.testing.ThreadStates;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -71,7 +72,7 @@ class CodeArtifactPypiExternalConnectionImporterTest {
     /** The episode id the default claim stub below hands out; every finish verify reuses it. */
     private static final long EPISODE_ID = 7L;
 
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
 
     private CodeArtifactService service;
     private PypiserverSidecarClient pypiserver;
@@ -370,6 +371,16 @@ class CodeArtifactPypiExternalConnectionImporterTest {
         assertEquals(List.of(), additional);
     }
 
+    /** A downstream repository listing these files through its upstreams leaves out what it refuses. */
+    @Test
+    void additionalExternalFilenamesLeavesOutAVersionTheCallerRefuses() {
+        List<CodeArtifactPypiExternalConnectionImporter.ExternalIndexFile> additional =
+                importer.additionalExternalFilenames(REGION, DOMAIN, OWNER, REPOSITORY, REPO_ID, PACKAGE_NAME,
+                        Set.of(), version -> !VERSION.equals(version));
+
+        assertEquals(List.of(), additional);
+    }
+
     @Test
     void additionalExternalFilenamesReturnsEmptyWhenNoConnectionIsConfigured() {
         CodeArtifactRepository repository = new CodeArtifactRepository();
@@ -616,5 +627,15 @@ class CodeArtifactPypiExternalConnectionImporterTest {
             file.put("yanked", false);
         }
         return toBytes(root);
+    }
+
+    /** An upstream deleted since a search order named it has no connection to fetch through. */
+    @Test
+    void aDeletedRepositoryHasNoExternalConnection() {
+        when(service.describeRepository(REGION, DOMAIN, OWNER, "deleted"))
+                .thenThrow(new AwsException("ResourceNotFoundException", "Repository 'deleted' not found.", 404));
+
+        assertFalse(importer.hasExternalConnection(REGION, DOMAIN, OWNER, "deleted"));
+        assertTrue(importer.hasExternalConnection(REGION, DOMAIN, OWNER, REPOSITORY));
     }
 }

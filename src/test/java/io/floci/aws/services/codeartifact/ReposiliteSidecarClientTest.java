@@ -1,14 +1,17 @@
 package io.floci.aws.services.codeartifact;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.floci.aws.core.common.Digests;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.XmlParser;
+import io.floci.aws.testing.ParallelLocks;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -49,9 +52,10 @@ import static org.mockito.Mockito.when;
  * its {@code maven} settings domain, and deploying/fetching/checking artifacts through it.
  * Reposilite's own behaviour (Maven repository semantics) is not re-tested here.
  */
+@ResourceLock(ParallelLocks.PORTS)
 class ReposiliteSidecarClientTest {
 
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
     private final List<String> requestedPaths = new CopyOnWriteArrayList<>();
     private final AtomicReference<String> settingsBody = new AtomicReference<>("{\"repositories\":[]}");
     private HttpServer server;
@@ -95,8 +99,8 @@ class ReposiliteSidecarClientTest {
 
         assertThat(requestedPaths, hasSize(2));
         JsonNode created = putBody.get().path("repositories").get(0);
-        assertThat(created.path("id").asText(), equalTo("dom--repo"));
-        assertThat(created.path("visibility").asText(), equalTo("PUBLIC"));
+        assertThat(created.path("id").asString(), equalTo("dom--repo"));
+        assertThat(created.path("visibility").asString(), equalTo("PUBLIC"));
         assertFalse(created.path("redeployment").asBoolean());
     }
 
@@ -187,7 +191,7 @@ class ReposiliteSidecarClientTest {
         assertTrue(deletedEntries.contains("com"));
         assertTrue(deletedEntries.contains("org"));
         List<String> remainingIds = new ArrayList<>();
-        putBody.get().path("repositories").forEach(node -> remainingIds.add(node.path("id").asText()));
+        putBody.get().path("repositories").forEach(node -> remainingIds.add(node.path("id").asString()));
         assertThat(remainingIds, equalTo(List.of("other--repo")));
     }
 
@@ -737,6 +741,85 @@ class ReposiliteSidecarClientTest {
 
         assertThrows(IllegalStateException.class, () -> client.deletePackage("dom--repo", "dom", "repo",
                 "com.example", "weird"));
+    }
+
+    @Test
+    void listPackageVersionDependenciesParsesTheFetchedPomsParentAndDependencies() {
+        settingsBody.set("{\"repositories\":[{\"id\":\"dom--repo\",\"visibility\":\"PUBLIC\",\"redeployment\":false}]}");
+        server.createContext("/api/settings/domain/maven", exchange -> respond(exchange, 200, settingsBody.get()));
+        String pom = "<project><parent><groupId>com.example</groupId><artifactId>parent-pom</artifactId>"
+                + "<version>1.0.0</version></parent><dependencies>"
+                + "<dependency><groupId>com.example</groupId><artifactId>other</artifactId>"
+                + "<version>2.0.0</version><scope>test</scope></dependency>"
+                + "</dependencies></project>";
+        server.createContext("/dom--repo/com/example/a/1.0/a-1.0.pom", exchange -> respond(exchange, 200, pom));
+
+        List<CodeArtifactService.PackageDependency> dependencies = client.listPackageVersionDependencies("dom--repo",
+                "dom", "repo", "com.example", "a", "1.0");
+
+        assertThat(dependencies, containsInAnyOrder(
+                new CodeArtifactService.PackageDependency("com.example", "parent-pom", "parent", "1.0.0"),
+                new CodeArtifactService.PackageDependency("com.example", "other", "test", "2.0.0")));
+    }
+
+    @Test
+    void listPackageVersionDependenciesIsEmptyWhenTheVersionHasNoPom() {
+        settingsBody.set("{\"repositories\":[{\"id\":\"dom--repo\",\"visibility\":\"PUBLIC\",\"redeployment\":false}]}");
+        server.createContext("/api/settings/domain/maven", exchange -> respond(exchange, 200, settingsBody.get()));
+        server.createContext("/dom--repo/com/example/a/1.0/a-1.0.pom", exchange -> respond(exchange, 404, ""));
+        server.createContext("/api/maven/details/dom--repo/com/example/a/1.0",
+                exchange -> respond(exchange, 200, "{\"name\":\"1.0\",\"type\":\"DIRECTORY\",\"files\":["
+                        + "{\"name\":\"a-1.0.jar\",\"type\":\"FILE\"}]}"));
+
+        assertThat(client.listPackageVersionDependencies("dom--repo", "dom", "repo", "com.example", "a", "1.0"),
+                equalTo(List.of()));
+    }
+
+    /**
+     * Qodo review finding: a {@code -SNAPSHOT} version's real POM is not named
+     * {@code <artifactId>-<version>.pom} at all - a real {@code mvn deploy} writes it under a
+     * timestamped unique-snapshot name instead - so the literal-name fetch misses and the fallback
+     * to the real directory listing must find and fetch the real file.
+     */
+    @Test
+    void listPackageVersionDependenciesResolvesASnapshotsRealTimestampedPom() {
+        settingsBody.set("{\"repositories\":[{\"id\":\"dom--repo\",\"visibility\":\"PUBLIC\",\"redeployment\":false}]}");
+        server.createContext("/api/settings/domain/maven", exchange -> respond(exchange, 200, settingsBody.get()));
+        server.createContext("/dom--repo/com/example/a/1.0-SNAPSHOT/a-1.0-SNAPSHOT.pom",
+                exchange -> respond(exchange, 404, ""));
+        server.createContext("/api/maven/details/dom--repo/com/example/a/1.0-SNAPSHOT",
+                exchange -> respond(exchange, 200, "{\"name\":\"1.0-SNAPSHOT\",\"type\":\"DIRECTORY\",\"files\":["
+                        + "{\"name\":\"a-1.0-20261115.120000-1.jar\",\"type\":\"FILE\"},"
+                        + "{\"name\":\"a-1.0-20261115.120000-1.pom\",\"type\":\"FILE\"}]}"));
+        String pom = "<project><dependencies><dependency><groupId>com.example</groupId>"
+                + "<artifactId>snapshot-dep</artifactId><version>1.0.0</version></dependency>"
+                + "</dependencies></project>";
+        server.createContext("/dom--repo/com/example/a/1.0-SNAPSHOT/a-1.0-20261115.120000-1.pom",
+                exchange -> respond(exchange, 200, pom));
+
+        List<CodeArtifactService.PackageDependency> dependencies = client.listPackageVersionDependencies("dom--repo",
+                "dom", "repo", "com.example", "a", "1.0-SNAPSHOT");
+
+        assertThat(dependencies, equalTo(List.of(
+                new CodeArtifactService.PackageDependency("com.example", "snapshot-dep", "compile", "1.0.0"))));
+    }
+
+    /**
+     * Qodo review finding: a genuine Reposilite error on the POM fetch (not a real 404) must
+     * surface as an error, not be silently reported as "no dependencies" - this reuses {@link
+     * #listPackageVersionAssetNames}'s own already-established unexpected-status handling as the
+     * fallback path, which is exactly what makes this case throw rather than return quietly.
+     */
+    @Test
+    void listPackageVersionDependenciesThrowsWhenTheFallbackListingFailsWithARealError() {
+        settingsBody.set("{\"repositories\":[{\"id\":\"dom--repo\",\"visibility\":\"PUBLIC\",\"redeployment\":false}]}");
+        server.createContext("/api/settings/domain/maven", exchange -> respond(exchange, 200, settingsBody.get()));
+        server.createContext("/dom--repo/com/example/a/1.0/a-1.0.pom", exchange -> respond(exchange, 404, ""));
+        server.createContext("/api/maven/details/dom--repo/com/example/a/1.0",
+                exchange -> respond(exchange, 500, "{\"status\":500,\"message\":\"internal error\"}"));
+
+        assertThrows(IllegalStateException.class,
+                () -> client.listPackageVersionDependencies("dom--repo", "dom", "repo", "com.example", "a", "1.0"));
     }
 
     @Test

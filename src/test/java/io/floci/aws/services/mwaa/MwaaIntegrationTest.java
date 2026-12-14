@@ -110,21 +110,22 @@ class MwaaIntegrationTest {
 
         given().contentType(JSON)
                 .body("{\"Tags\":{\"team\":\"data\",\"env\":\"test\"}}")
-                .when().post("/tags/" + arn)
+                .when().post("/tags/{arn}", arn)
                 .then().statusCode(204);
 
         given().contentType(JSON)
-                .when().get("/tags/" + arn)
+                .when().get("/tags/{arn}", arn)
                 .then().statusCode(200)
                 .body("Tags.team", equalTo("data"))
                 .body("Tags.env", equalTo("test"));
 
         given().contentType(JSON)
-                .when().delete("/tags/" + arn + "?tagKeys=env")
+                .queryParam("tagKeys", "env")
+                .when().delete("/tags/{arn}", arn)
                 .then().statusCode(204);
 
         given().contentType(JSON)
-                .when().get("/tags/" + arn)
+                .when().get("/tags/{arn}", arn)
                 .then().statusCode(200)
                 .body("Tags.team", equalTo("data"))
                 .body("Tags.env", nullValue());
@@ -161,7 +162,8 @@ class MwaaIntegrationTest {
     @Test
     @Order(10)
     void everySupportedAirflowVersionRoundTrips() {
-        String[] versions = {"2.10.5", "2.9.3", "2.8.4"};
+        String[] versions = {"2.11.2", "2.11.0", "2.10.5", "2.10.3", "2.10.1", "2.9.3", "2.9.2", "2.8.4", "2.8.1",
+                "2.7.2"};
         for (String version : versions) {
             String name = "mwaa-it-v" + version.replace(".", "");
             given().contentType(JSON)

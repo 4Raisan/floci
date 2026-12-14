@@ -1,8 +1,6 @@
 package io.floci.aws.services.cloudwatch.metrics;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.testing.PartitionCleanup;
 import io.floci.aws.testing.RestAssuredJsonUtils;
 import io.quarkus.test.common.http.TestHTTPResource;
@@ -12,18 +10,19 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.net.URI;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-import static io.restassured.RestAssured.given;
 import static org.junit.jupiter.api.Assertions.*;
 
 @QuarkusTest
 class CompositeAlarmIntegrationTest {
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
     private static final String SCOPE =
             "AWS4-HMAC-SHA256 Credential=test/20261010/cn-north-1/monitoring/aws4_request";
 
@@ -228,9 +227,9 @@ class CompositeAlarmIntegrationTest {
         assertEquals(arn + parent + " was created and its alarm rule evaluates to OK", created.get("StateReason"));
         JsonNode triggering = MAPPER.readTree(created.get("StateReasonData")).path("triggeringAlarms");
         assertEquals(1, triggering.size(), created.get("StateReasonData"));
-        assertEquals(arn + child, triggering.path(0).path("arn").asText());
-        assertEquals("INSUFFICIENT_DATA", triggering.path(0).path("state").path("value").asText());
-        assertTrue(triggering.path(0).path("state").path("timestamp").asText()
+        assertEquals(arn + child, triggering.path(0).path("arn").asString());
+        assertEquals("INSUFFICIENT_DATA", triggering.path(0).path("state").path("value").asString());
+        assertTrue(triggering.path(0).path("state").path("timestamp").asString()
                 .matches("\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}\\+0000"), created.get("StateReasonData"));
 
         call(json, "SetAlarmState", Map.of("AlarmName", child, "StateValue", "ALARM", "StateReason", "breached"))
@@ -266,7 +265,7 @@ class CompositeAlarmIntegrationTest {
         }
     }
 
-    private Map<String, String> composite(boolean json, String name) throws JsonProcessingException {
+    private Map<String, String> composite(boolean json, String name) {
         Response response = call(json, "DescribeAlarms", Map.of("AlarmNames", List.of(name),
                 "AlarmTypes", List.of("CompositeAlarm")));
         response.then().statusCode(200);
@@ -283,33 +282,11 @@ class CompositeAlarmIntegrationTest {
         return json ? response.jsonPath().getString("message") : response.xmlPath().getString("ErrorResponse.Error.Message");
     }
 
-    private Response call(boolean json, String operation, Map<String, ?> body)
-            throws JsonProcessingException {
+    private Response call(boolean json, String operation, Map<String, ?> body) {
         if ("PutCompositeAlarm".equals(operation) || "PutMetricAlarm".equals(operation)) {
             String name = body.get("AlarmName").toString();
-            cleanup.register(() -> given().port(baseUri.getPort()).contentType("application/x-amz-json-1.0")
-                    .header("Authorization", SCOPE)
-                    .header("X-Amz-Target", "GraniteServiceVersion20100801.DeleteAlarms")
-                    .body(MAPPER.valueToTree(Map.of("AlarmNames", List.of(name))).toString())
-                    .post("/").then().statusCode(200));
+            cleanup.register(() -> CloudWatchTestRequests.deleteAlarmJson(baseUri, SCOPE, name));
         }
-        if (json) {
-            return given().contentType("application/x-amz-json-1.0").header("Authorization", SCOPE)
-                    .header("X-Amz-Target", "GraniteServiceVersion20100801." + operation)
-                    .body(MAPPER.writeValueAsString(body)).post("/");
-        }
-        Map<String, Object> form = new LinkedHashMap<>();
-        form.put("Action", operation);
-        body.forEach((key, value) -> {
-            if (value instanceof List<?> values) {
-                for (int index = 0; index < values.size(); index++) {
-                    form.put(key + ".member." + (index + 1), values.get(index));
-                }
-            } else {
-                form.put(key, value);
-            }
-        });
-        return given().contentType("application/x-www-form-urlencoded").header("Authorization", SCOPE)
-                .formParams(form).post("/");
+        return CloudWatchTestRequests.call(baseUri, SCOPE, json, operation, body);
     }
 }

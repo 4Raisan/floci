@@ -1,24 +1,37 @@
 package io.floci.aws.services.batch;
 
 import io.quarkus.test.junit.QuarkusTest;
+import io.restassured.response.Response;
 import io.restassured.specification.RequestSpecification;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @QuarkusTest
 class BatchIntegrationTest {
 
     private static final String AUTH =
             "AWS4-HMAC-SHA256 Credential=test/20260205/us-east-1/batch/aws4_request";
+    private static final String EU_AUTH =
+            "AWS4-HMAC-SHA256 Credential=test/20260205/eu-west-1/batch/aws4_request";
 
     @Test
     void submitDescribeAndListImmediateJob() {
@@ -492,6 +505,94 @@ class BatchIntegrationTest {
     }
 
     @Test
+    void listJobsInvalidMaxResultsCarriesBatchErrorEnvelopeAndRequestId() {
+        String suffix = uniqueSuffix();
+        String queueArn = createQueue("batch-error-envelope-queue-" + suffix,
+                createComputeEnvironment("batch-error-envelope-ce-" + suffix));
+        List<Executable> checks = new ArrayList<>();
+
+        for (String selector : List.of("jobQueue", "arrayJobId", "multiNodeJobId")) {
+            String value = "jobQueue".equals(selector) ? queueArn : "missing-job";
+            for (long maxResults : List.of(0L, -1L, -2147483649L, 4294967297L)) {
+                checks.add(() -> {
+                    Response response = givenJson("{\"%s\":\"%s\",\"maxResults\":%d}"
+                            .formatted(selector, value, maxResults))
+                    .when()
+                        .post("/v1/listjobs");
+                    assertBatchClientReason(response);
+                });
+            }
+        }
+        assertAll(checks);
+    }
+
+    @Test
+    void listJobsMissingSelectorUsesBatchQueueReason() {
+        Response response = givenJson("{}")
+        .when()
+            .post("/v1/listjobs");
+        assertEquals("Job queue name is required.", assertBatchClientReason(response));
+    }
+
+    @Test
+    void listJobsArrayAndMultiNodeSelectorsUseSpecificReason() {
+        Response response = givenJson("{\"arrayJobId\":\"array-id\",\"multiNodeJobId\":\"node-id\"}")
+        .when()
+            .post("/v1/listjobs");
+        assertEquals("Array job id and multinode job id cannot both be set.", assertBatchClientReason(response));
+    }
+
+    @Test
+    void listJobsQueueAndAnotherSelectorKeepExclusiveReason() {
+        for (String otherSelector : List.of("arrayJobId", "multiNodeJobId")) {
+            Response response = givenJson("{\"jobQueue\":\"queue\",\"%s\":\"job-id\"}"
+                    .formatted(otherSelector))
+            .when()
+                .post("/v1/listjobs");
+            assertEquals("Exactly one of jobQueue, arrayJobId, or multiNodeJobId is required",
+                    assertBatchClientReason(response));
+        }
+    }
+
+    @Test
+    void listJobsMalformedJsonUsesBatchErrorEnvelopeAndRequestId() {
+        Response response = givenJson("{\"jobQueue\":")
+        .when()
+            .post("/v1/listjobs");
+        assertEquals("Malformed JSON request body.", assertBatchClientReason(response));
+    }
+
+    @Test
+    void describeJobsTooManyIdsUsesBatchErrorEnvelopeAndRequestId() {
+        List<String> ids = new ArrayList<>();
+        for (int i = 0; i < 101; i++) {
+            ids.add("\"missing-job-" + i + "\"");
+        }
+        Response response = givenJson("{\"jobs\":[%s]}".formatted(String.join(",", ids)))
+        .when()
+            .post("/v1/describejobs");
+        assertEquals("Maximum number of jobs supported is  100 .", assertBatchClientReason(response));
+    }
+
+    @Test
+    void describeJobsMalformedJsonUsesBatchErrorEnvelopeAndRequestId() {
+        Response response = givenJson("{\"jobs\":")
+        .when()
+            .post("/v1/describejobs");
+        assertEquals("Malformed JSON request body.", assertBatchClientReason(response));
+    }
+
+    @Test
+    void otherBatchMalformedJsonKeepsUnwrappedError() {
+        Response response = givenJson("{\"jobQueues\":")
+        .when()
+            .post("/v1/describejobqueues");
+        response.then().statusCode(400)
+                .body("__type", equalTo("ClientException"))
+                .body("message", equalTo("Malformed JSON request body."));
+    }
+
+    @Test
     void updateAndDeleteJobQueueSupportsTeardownFlow() {
         String suffix = uniqueSuffix();
         String queueName = "teardown-queue-" + suffix;
@@ -760,22 +861,34 @@ class BatchIntegrationTest {
     void tagRoutesTagListAndUntagAResource() {
         String suffix = uniqueSuffix();
         String computeArn = createComputeEnvironment("batch-tags-ce-" + suffix);
+        // AWS serves Batch's tagging on /v1/tags/{resourceArn}, the ARN's slash encoded as an SDK sends it: one sent
+        // unencoded is no route of Batch's.
+        given()
+            .header("Authorization", AUTH)
+        .when()
+            .get("/v1/tags/" + computeArn)
+        .then()
+            .statusCode(400)
+            .body("message", equalTo("Invalid resource ARN: " + computeArn));
 
         givenJson("{\"tags\":{\"team\":\"a\",\"tier\":\"gold\"}}")
+            .urlEncodingEnabled(false)
         .when()
-            .post("/v1/tags/" + computeArn)
+            .post(tagsPath(computeArn))
         .then()
             .statusCode(200);
         givenJson("{\"tags\":{\"env\":\"blue\"}}")
+            .urlEncodingEnabled(false)
         .when()
-            .post("/v1/tags/" + computeArn)
+            .post(tagsPath(computeArn))
         .then()
             .statusCode(200);
 
         given()
             .header("Authorization", AUTH)
+            .urlEncodingEnabled(false)
         .when()
-            .get("/v1/tags/" + computeArn)
+            .get(tagsPath(computeArn))
         .then()
             .statusCode(200)
             .body("tags.team", equalTo("a"))
@@ -785,15 +898,17 @@ class BatchIntegrationTest {
         given()
             .header("Authorization", AUTH)
             .queryParam("tagKeys", "tier", "env")
+            .urlEncodingEnabled(false)
         .when()
-            .delete("/v1/tags/" + computeArn)
+            .delete(tagsPath(computeArn))
         .then()
             .statusCode(200);
 
         given()
             .header("Authorization", AUTH)
+            .urlEncodingEnabled(false)
         .when()
-            .get("/v1/tags/" + computeArn)
+            .get(tagsPath(computeArn))
         .then()
             .statusCode(200)
             .body("tags.team", equalTo("a"))
@@ -801,16 +916,253 @@ class BatchIntegrationTest {
 
         given()
             .header("Authorization", AUTH)
+            .urlEncodingEnabled(false)
         .when()
-            .get("/v1/tags/arn:aws:batch:us-east-1:000000000000:job-queue/never-" + suffix)
+            .get(tagsPath("arn:aws:batch:us-east-1:000000000000:job-queue/never-" + suffix))
         .then()
             .statusCode(400)
             .header("X-Amzn-Errortype", "ClientException");
     }
 
+    @Test
+    void resourcesOfOneRegionAreInvisibleFromAnother() {
+        String suffix = uniqueSuffix();
+        String ceName = "batch-region-ce-" + suffix;
+        String queueName = "batch-region-queue-" + suffix;
+        String definitionName = "batch-region-job-" + suffix;
+        String ceArn = createComputeEnvironment(ceName);
+        String queueArn = createQueue(queueName, ceArn);
+        String definitionArn = registerJobDefinition(definitionName, "[]", "[]");
+        String jobId = submit(queueArn, definitionArn, "batch-region-submit-" + suffix);
+
+        givenJson(EU_AUTH, "{}")
+        .when()
+            .post("/v1/describecomputeenvironments")
+        .then()
+            .statusCode(200)
+            .body("computeEnvironments.computeEnvironmentArn", not(hasItem(ceArn)));
+        givenJson(EU_AUTH, "{\"computeEnvironments\":[\"%s\",\"%s\"]}".formatted(ceName, ceArn))
+        .when()
+            .post("/v1/describecomputeenvironments")
+        .then()
+            .statusCode(200)
+            .body("computeEnvironments", hasSize(0));
+        givenJson(EU_AUTH, "{}")
+        .when()
+            .post("/v1/describejobqueues")
+        .then()
+            .statusCode(200)
+            .body("jobQueues.jobQueueArn", not(hasItem(queueArn)));
+        givenJson(EU_AUTH, "{\"jobQueues\":[\"%s\",\"%s\"]}".formatted(queueName, queueArn))
+        .when()
+            .post("/v1/describejobqueues")
+        .then()
+            .statusCode(200)
+            .body("jobQueues", hasSize(0));
+        givenJson(EU_AUTH, "{}")
+        .when()
+            .post("/v1/describejobdefinitions")
+        .then()
+            .statusCode(200)
+            .body("jobDefinitions.jobDefinitionArn", not(hasItem(definitionArn)));
+        givenJson(EU_AUTH, "{\"jobDefinitions\":[\"%s\"]}".formatted(definitionArn))
+        .when()
+            .post("/v1/describejobdefinitions")
+        .then()
+            .statusCode(200)
+            .body("jobDefinitions", hasSize(0));
+        givenJson(EU_AUTH, "{\"jobs\":[\"%s\"]}".formatted(jobId))
+        .when()
+            .post("/v1/describejobs")
+        .then()
+            .statusCode(200)
+            .body("jobs", hasSize(0));
+        givenJson(EU_AUTH, "{\"jobId\":\"%s\",\"reason\":\"other region\"}".formatted(jobId))
+        .when()
+            .post("/v1/terminatejob")
+        .then()
+            .statusCode(400)
+            .header("X-Amzn-Errortype", "ClientException");
+        givenJson(EU_AUTH, "{\"jobQueue\":\"%s\"}".formatted(queueName))
+        .when()
+            .post("/v1/listjobs")
+        .then()
+            .statusCode(400)
+            .header("X-Amzn-Errortype", "ClientException");
+        givenJson(EU_AUTH, """
+                {"jobName":"batch-region-eu-%s","jobQueue":"%s","jobDefinition":"%s"}
+                """.formatted(suffix, queueArn, definitionArn))
+        .when()
+            .post("/v1/submitjob")
+        .then()
+            .statusCode(400)
+            .header("X-Amzn-Errortype", "ClientException");
+        given()
+            .header("Authorization", EU_AUTH)
+            .urlEncodingEnabled(false)
+        .when()
+            .get(tagsPath(ceArn))
+        .then()
+            .statusCode(400)
+            .header("X-Amzn-Errortype", "ClientException");
+
+        String euCeArn = givenJson(EU_AUTH, """
+                {"computeEnvironmentName":"%s","type":"MANAGED",
+                 "computeResources":{"type":"FARGATE","maxvCpus":4}}
+                """.formatted(ceName))
+        .when()
+            .post("/v1/createcomputeenvironment")
+        .then()
+            .statusCode(200)
+            .body("computeEnvironmentArn", containsString(":batch:eu-west-1:"))
+            .extract().path("computeEnvironmentArn");
+        givenJson(EU_AUTH, """
+                {"jobDefinitionName":"%s","type":"container","platformCapabilities":["FARGATE"],
+                 "containerProperties":{"image":"public.ecr.aws/example/job:latest","command":[],
+                  "resourceRequirements":[{"type":"VCPU","value":"1"},{"type":"MEMORY","value":"512"}]}}
+                """.formatted(definitionName))
+        .when()
+            .post("/v1/registerjobdefinition")
+        .then()
+            .statusCode(200)
+            .body("revision", equalTo(1));
+        String secondRevisionArn = registerJobDefinition(definitionName, "[]", "[]");
+        givenJson("{\"jobDefinitions\":[\"%s\"]}".formatted(secondRevisionArn))
+        .when()
+            .post("/v1/describejobdefinitions")
+        .then()
+            .statusCode(200)
+            .body("jobDefinitions[0].revision", equalTo(2));
+
+        givenJson("{\"computeEnvironments\":[\"%s\"]}".formatted(ceName))
+        .when()
+            .post("/v1/describecomputeenvironments")
+        .then()
+            .statusCode(200)
+            .body("computeEnvironments", hasSize(1))
+            .body("computeEnvironments[0].computeEnvironmentArn", equalTo(ceArn));
+        givenJson("{\"jobs\":[\"%s\"]}".formatted(jobId))
+        .when()
+            .post("/v1/describejobs")
+        .then()
+            .statusCode(200)
+            .body("jobs", hasSize(1));
+
+        deregister(AUTH, definitionName + ":1");
+        deregister(AUTH, definitionName + ":2");
+        deregister(EU_AUTH, definitionName + ":1");
+        deleteQueue(AUTH, queueArn);
+        deleteComputeEnvironment(AUTH, ceArn);
+        deleteComputeEnvironment(EU_AUTH, euCeArn);
+    }
+
+    @Test
+    void aJobDefinitionArnOfAnotherRegionNeverReachesTheLocalRevision() {
+        String definitionName = "batch-region-arn-" + uniqueSuffix();
+        String usArn = registerJobDefinition(definitionName, "[]", "[]");
+        String euArn = givenJson(EU_AUTH, """
+                {"jobDefinitionName":"%s","type":"container","platformCapabilities":["FARGATE"],
+                 "containerProperties":{"image":"public.ecr.aws/example/job:latest","command":[],
+                  "resourceRequirements":[{"type":"VCPU","value":"1"},{"type":"MEMORY","value":"512"}]}}
+                """.formatted(definitionName))
+        .when()
+            .post("/v1/registerjobdefinition")
+        .then()
+            .statusCode(200)
+            .body("revision", equalTo(1))
+            .extract().path("jobDefinitionArn");
+
+        givenJson(EU_AUTH, "{\"jobDefinitions\":[\"%s\"]}".formatted(usArn))
+        .when()
+            .post("/v1/describejobdefinitions")
+        .then()
+            .statusCode(200)
+            .body("jobDefinitions", hasSize(0));
+        given()
+            .header("Authorization", EU_AUTH)
+            .urlEncodingEnabled(false)
+        .when()
+            .get(tagsPath(usArn))
+        .then()
+            .statusCode(400)
+            .header("X-Amzn-Errortype", "ClientException");
+        givenJson(EU_AUTH, "{\"jobDefinition\":\"%s\"}".formatted(usArn))
+        .when()
+            .post("/v1/deregisterjobdefinition")
+        .then()
+            .statusCode(400)
+            .header("X-Amzn-Errortype", "ClientException");
+        givenJson(EU_AUTH, "{\"jobDefinitions\":[\"%s\"]}".formatted(euArn))
+        .when()
+            .post("/v1/describejobdefinitions")
+        .then()
+            .statusCode(200)
+            .body("jobDefinitions[0].status", equalTo("ACTIVE"));
+
+        deregister(AUTH, definitionName + ":1");
+        deregister(EU_AUTH, definitionName + ":1");
+    }
+
+    private static void deregister(String auth, String definition) {
+        givenJson(auth, "{\"jobDefinition\":\"%s\"}".formatted(definition))
+        .when()
+            .post("/v1/deregisterjobdefinition")
+        .then()
+            .statusCode(200);
+    }
+
+    private static void deleteQueue(String auth, String queueArn) {
+        givenJson(auth, "{\"jobQueue\":\"%s\",\"state\":\"DISABLED\"}".formatted(queueArn))
+        .when()
+            .post("/v1/updatejobqueue")
+        .then()
+            .statusCode(200);
+        givenJson(auth, "{\"jobQueue\":\"%s\"}".formatted(queueArn))
+        .when()
+            .post("/v1/deletejobqueue")
+        .then()
+            .statusCode(200);
+    }
+
+    private static void deleteComputeEnvironment(String auth, String ceArn) {
+        givenJson(auth, "{\"computeEnvironment\":\"%s\",\"state\":\"DISABLED\"}".formatted(ceArn))
+        .when()
+            .post("/v1/updatecomputeenvironment")
+        .then()
+            .statusCode(200);
+        givenJson(auth, "{\"computeEnvironment\":\"%s\"}".formatted(ceArn))
+        .when()
+            .post("/v1/deletecomputeenvironment")
+        .then()
+            .statusCode(200);
+    }
+
+    /** The tag route of a resource, its ARN encoded as an SDK sends it. */
+    private static String tagsPath(String arn) {
+        return "/v1/tags/" + URLEncoder.encode(arn, StandardCharsets.UTF_8);
+    }
+
+    private static String assertBatchClientReason(Response response) {
+        response.then().statusCode(400)
+                .body("__type", equalTo("ClientException"));
+        String requestId = response.header("x-amzn-RequestId");
+        assertTrue(requestId != null && !requestId.isBlank());
+        assertEquals(requestId, response.header("x-amz-request-id"));
+        String message = response.jsonPath().getString("message");
+        String prefix = "Error executing request, Exception : ";
+        String suffix = ", RequestId: " + requestId;
+        assertTrue(message != null && message.startsWith(prefix) && message.endsWith(suffix), message);
+        assertTrue(message.length() > prefix.length() + suffix.length(), message);
+        return message.substring(prefix.length(), message.length() - suffix.length());
+    }
+
     private static RequestSpecification givenJson(String body) {
+        return givenJson(AUTH, body);
+    }
+
+    private static RequestSpecification givenJson(String auth, String body) {
         return given()
-                .header("Authorization", AUTH)
+                .header("Authorization", auth)
                 .contentType("application/json")
                 .body(body);
     }

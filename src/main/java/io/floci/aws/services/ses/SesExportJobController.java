@@ -1,9 +1,6 @@
 package io.floci.aws.services.ses;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.floci.aws.core.common.MediaTypes;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.services.ses.model.ExportJob;
@@ -19,6 +16,10 @@ import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import static io.floci.aws.services.ses.SesV2Json.intMemberOrAbsent;
 import static io.floci.aws.services.ses.SesV2Json.putTimestamp;
@@ -35,7 +36,7 @@ import static io.floci.aws.services.ses.SesV2Json.stringMemberOrAbsent;
  * {@code NotFoundException} 404 with the same sentence.
  */
 @Path("/v2/email")
-@Produces(MediaType.APPLICATION_JSON)
+@Produces(MediaTypes.APPLICATION_JSON_UTF8)
 @Consumes(MediaType.APPLICATION_JSON)
 public class SesExportJobController {
 
@@ -87,11 +88,11 @@ public class SesExportJobController {
 
         putTimestamp(result, "CreatedTimestamp", job.getCreatedTimestamp());
         putTimestamp(result, "CompletedTimestamp", job.getCompletedTimestamp());
+        // AWS returns the structure even before a count exists. It never fills
+        // ExportedRecordsCount, so Floci leaves that out although the model carries it.
+        ObjectNode statistics = result.putObject("Statistics");
         if (job.getProcessedRecordsCount() != null) {
-            // AWS returns only ProcessedRecordsCount, never ExportedRecordsCount, so neither does
-            // Floci even though the model carries both.
-            result.putObject("Statistics")
-                    .put("ProcessedRecordsCount", job.getProcessedRecordsCount());
+            statistics.put("ProcessedRecordsCount", job.getProcessedRecordsCount());
         }
         if (job.getErrorMessage() != null) {
             result.putObject("FailureInfo").put("ErrorMessage", job.getErrorMessage());

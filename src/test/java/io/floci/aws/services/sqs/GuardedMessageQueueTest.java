@@ -1,26 +1,29 @@
 package io.floci.aws.services.sqs;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RequestContext;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.HybridStorage;
-import io.floci.aws.core.storage.InMemoryStorage;
-import io.floci.aws.core.storage.PersistentStorage;
-import io.floci.aws.core.storage.StorageBackend;
-import io.floci.aws.core.storage.WalStorage;
 import io.floci.aws.services.sqs.GuardedMessageQueue.ClaimResult;
 import io.floci.aws.services.sqs.GuardedMessageQueue.HandleResult;
 import io.floci.aws.services.sqs.GuardedMessageQueue.MessageCounts;
 import io.floci.aws.services.sqs.model.Message;
 import io.floci.aws.services.sqs.model.MessageAttributeValue;
+import io.floci.aws.testing.ParallelLocks;
+import io.floci.aws.testing.StorageTestBackends;
+import io.floci.core.storage.InMemoryStorage;
+import io.floci.core.storage.StorageBackend;
+import io.floci.core.storage.WalDialect;
+import io.floci.core.storage.WalStorage;
 import jakarta.enterprise.inject.Instance;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.core.type.TypeReference;
 
 import java.nio.file.Path;
 import java.time.Instant;
@@ -52,6 +55,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+@ResourceLock(value = ParallelLocks.PORTS, mode = ResourceAccessMode.READ)
 class GuardedMessageQueueTest {
 
     private static final String KEY = "us-east-1::/000000000000/failure";
@@ -149,6 +153,42 @@ class GuardedMessageQueueTest {
 
         ClaimResult reClaimed = queue.claimVisibleMessages(1, 30, false, -1, null);
         assertEquals(1, reClaimed.claimed().size());
+    }
+
+    @Test
+    void changeVisibility_expectedVisibleAtNoLongerCurrent_keepsTheNewerVisibility() {
+        queue.addMessage(new Message("msg"));
+        Message claimed = queue.claimVisibleMessages(1, 30, false, -1, null).claimed().get(0);
+        Instant setByClaim = claimed.getVisibleAt();
+        ReceiptHandle handle = ReceiptHandle.parse(claimed.getReceiptHandle());
+        assertEquals(HandleResult.APPLIED, queue.changeVisibility(handle, 60, false));
+
+        assertEquals(HandleResult.VISIBILITY_CHANGED, queue.changeVisibility(handle, setByClaim, 0, false));
+        assertTrue(queue.claimVisibleMessages(1, 30, false, -1, null).claimed().isEmpty());
+    }
+
+    @Test
+    void changeVisibility_expectedVisibleAtStillCurrent_appliesTheTimeout() {
+        queue.addMessage(new Message("msg"));
+        Message claimed = queue.claimVisibleMessages(1, 30, false, -1, null).claimed().get(0);
+        ReceiptHandle handle = ReceiptHandle.parse(claimed.getReceiptHandle());
+
+        assertEquals(HandleResult.APPLIED, queue.changeVisibility(handle, claimed.getVisibleAt(), 0, false));
+        assertEquals(1, queue.claimVisibleMessages(1, 30, false, -1, null).claimed().size());
+    }
+
+    @Test
+    void changeVisibility_fifoMessageReceivedAgain_keepsTheNewReceiversVisibility() {
+        Message message = new Message("msg");
+        message.setMessageGroupId("group");
+        queue.addMessage(message);
+        Message first = queue.claimVisibleMessages(1, 0, true, -1, null).claimed().get(0);
+        ReceiptHandle firstHandle = ReceiptHandle.parse(first.getReceiptHandle());
+        Instant setByFirstClaim = first.getVisibleAt();
+        assertEquals(1, queue.claimVisibleMessages(1, 30, true, -1, null).claimed().size());
+
+        assertEquals(HandleResult.VISIBILITY_CHANGED, queue.changeVisibility(firstHandle, setByFirstClaim, 0, true));
+        assertTrue(queue.claimVisibleMessages(1, 30, true, -1, null).claimed().isEmpty());
     }
 
     @Test
@@ -646,7 +686,7 @@ class GuardedMessageQueueTest {
 
             CompactingStore() {
                 super(snapshot, directory.resolve("messages.wal"), new TypeReference<Map<String, List<Message>>>() {},
-                        Long.MAX_VALUE);
+                        Long.MAX_VALUE, WalDialect.AWS_CBOR);
             }
 
             @Override
@@ -667,7 +707,7 @@ class GuardedMessageQueueTest {
 
             assertThrows(IllegalStateException.class, () -> queue.claimVisibleMessages(1, 900, true, -1, null));
 
-            assertEquals(0, new ObjectMapper().readTree(snapshot.toFile()).path(KEY).get(0).path("receiveCount").asInt());
+            assertEquals(0, JacksonConfig.jsonMapper().readTree(snapshot.toFile()).path(KEY).get(0).path("receiveCount").asInt());
             assertEquals(0, queue.peekAll().getFirst().getReceiveCount());
         } finally {
             store.shutdown();
@@ -923,18 +963,13 @@ class GuardedMessageQueueTest {
         assertEquals(deadline, message.getVisibleAt());
     }
 
-    enum SnapshotBackend { PERSISTENT, HYBRID, WAL }
-
     @ParameterizedTest
-    @EnumSource(SnapshotBackend.class)
-    void serializingBackendsKeepLoadedAndSavedMessagesDetached(SnapshotBackend mode) throws Exception {
+    @ValueSource(strings = {"persistent", "hybrid", "wal"})
+    void serializingBackendsKeepLoadedAndSavedMessagesDetached(String mode) throws Exception {
         Path snapshot = directory.resolve("messages.json");
         TypeReference<Map<String, List<Message>>> type = new TypeReference<>() {};
-        StorageBackend<String, List<Message>> raw = switch (mode) {
-            case PERSISTENT -> new PersistentStorage<>(snapshot, type);
-            case HYBRID -> new HybridStorage<>(snapshot, type, Long.MAX_VALUE);
-            case WAL -> new WalStorage<>(snapshot, directory.resolve("messages.wal"), type, Long.MAX_VALUE);
-        };
+        StorageBackend<String, List<Message>> raw = StorageTestBackends.create(
+                mode, snapshot, directory.resolve("messages.wal"), type, Long.MAX_VALUE);
         raw.load();
         try {
             for (boolean accountAware : List.of(false, true)) {
@@ -962,17 +997,13 @@ class GuardedMessageQueueTest {
 
                 assertEquals(0, stored.getReceiveCount());
                 assertArrayEquals(new byte[] {1, 2, 3}, stored.getMessageAttributes().get("binary").getBinaryValue());
-                assertEquals("acknowledged", new ObjectMapper().readTree(snapshot.toFile())
-                        .path(rawKey).get(0).path("body").asText());
-                assertEquals("Binary", new ObjectMapper().readTree(snapshot.toFile())
-                        .path(rawKey).get(0).path("messageAttributes").path("binary").path("dataType").asText());
+                assertEquals("acknowledged", JacksonConfig.jsonMapper().readTree(snapshot.toFile())
+                        .path(rawKey).get(0).path("body").asString());
+                assertEquals("Binary", JacksonConfig.jsonMapper().readTree(snapshot.toFile())
+                        .path(rawKey).get(0).path("messageAttributes").path("binary").path("dataType").asString());
             }
         } finally {
-            if (raw instanceof HybridStorage<?, ?> hybrid) {
-                hybrid.shutdown();
-            } else if (raw instanceof WalStorage<?, ?> wal) {
-                wal.shutdown();
-            }
+            StorageTestBackends.close(raw);
         }
     }
 

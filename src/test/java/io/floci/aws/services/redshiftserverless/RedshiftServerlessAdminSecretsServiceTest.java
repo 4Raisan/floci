@@ -1,10 +1,8 @@
 package io.floci.aws.services.redshiftserverless;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
@@ -20,6 +18,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -103,7 +104,9 @@ class RedshiftServerlessAdminSecretsServiceTest {
         when(secrets.describeSecret(SECRET_ARN, REGION)).thenReturn(secret);
         when(secrets.createSecret(any(), any(), any(), any(), any(), any(), any(), any())).thenReturn(secret);
         when(secrets.createSecret(any(), any(), any(), any(), any(), any(), any(), any(), any())).thenReturn(secret);
-        mapper = new ObjectMapper().findAndRegisterModules();
+        mapper = JacksonConfig.jsonMapperBuilder()
+                .findAndAddModules()
+                .build();
         config = mock(EmulatorConfig.class, RETURNS_DEEP_STUBS);
         when(config.storage().persistentPath()).thenReturn(tempDir.toString());
         service = new RedshiftServerlessService(storageFactory, regions, endpoints, runtime, config,
@@ -141,7 +144,8 @@ class RedshiftServerlessAdminSecretsServiceTest {
         assertSame(failure, assertThrows(IllegalStateException.class, () -> update(null, null, true)));
         verify(runtime).changeMasterPassword(ACCOUNT, REGION, WORKGROUP, "admin", "analytics",
                 ORIGINAL_PASSWORD, GENERATED_PASSWORD);
-        verify(runtime).restoreMasterPassword(ACCOUNT, REGION, WORKGROUP, "admin", "analytics", ORIGINAL_PASSWORD);
+        verify(runtime).changeMasterPassword(ACCOUNT, REGION, WORKGROUP, "admin", "analytics", null,
+                ORIGINAL_PASSWORD);
         verify(secrets).deleteSecret(SECRET_ARN, null, true, REGION);
         assertSame(previous, service.getNamespace(NAME, REGION));
         assertNull(previous.getAdminPasswordSecretArn());
@@ -155,10 +159,10 @@ class RedshiftServerlessAdminSecretsServiceTest {
         ArgumentCaptor<String> values = ArgumentCaptor.forClass(String.class);
         verify(secrets).putSecretValue(eq(SECRET_ARN), values.capture(), isNull(), isNull(), eq(REGION), any());
         JsonNode value = mapper.readTree(values.getValue());
-        assertEquals("renamed_admin", value.path("username").asText());
-        assertEquals(GENERATED_PASSWORD, value.path("password").asText());
-        assertEquals("analytics", value.path("dbname").asText());
-        assertEquals("redshift", value.path("engine").asText());
+        assertEquals("renamed_admin", value.path("username").asString());
+        assertEquals(GENERATED_PASSWORD, value.path("password").asString());
+        assertEquals("analytics", value.path("dbname").asString());
+        assertEquals("redshift", value.path("engine").asString());
         assertEquals(SECRET_ARN, updated.getAdminPasswordSecretArn());
         verify(secrets, never()).deleteSecret(any(), any(), anyBoolean(), any());
     }
@@ -172,10 +176,10 @@ class RedshiftServerlessAdminSecretsServiceTest {
         ArgumentCaptor<String> values = ArgumentCaptor.forClass(String.class);
         verify(secrets, times(2)).putSecretValue(eq(SECRET_ARN), values.capture(), isNull(), isNull(), eq(REGION), any());
         List<String> writes = values.getAllValues();
-        assertEquals("renamed_admin", mapper.readTree(writes.getFirst()).path("username").asText());
+        assertEquals("renamed_admin", mapper.readTree(writes.getFirst()).path("username").asString());
         JsonNode restored = mapper.readTree(writes.getLast());
-        assertEquals("admin", restored.path("username").asText());
-        assertEquals(GENERATED_PASSWORD, restored.path("password").asText());
+        assertEquals("admin", restored.path("username").asString());
+        assertEquals(GENERATED_PASSWORD, restored.path("password").asString());
         assertSame(previous, service.getNamespace(NAME, REGION));
         assertEquals("admin", previous.getAdminUsername());
         verify(secrets, never()).deleteSecret(any(), any(), anyBoolean(), any());
@@ -190,7 +194,8 @@ class RedshiftServerlessAdminSecretsServiceTest {
         assertSame(failure, assertThrows(IllegalStateException.class,
                 () -> update(null, ORIGINAL_PASSWORD, false)));
         verify(secrets, never()).deleteSecret(any(), any(), anyBoolean(), any());
-        verify(runtime).restoreMasterPassword(ACCOUNT, REGION, WORKGROUP, "admin", "analytics", GENERATED_PASSWORD);
+        verify(runtime).changeMasterPassword(ACCOUNT, REGION, WORKGROUP, "admin", "analytics", null,
+                GENERATED_PASSWORD);
         assertSame(previous, service.getNamespace(NAME, REGION));
         assertEquals(SECRET_ARN, previous.getAdminPasswordSecretArn());
     }
@@ -287,7 +292,6 @@ class RedshiftServerlessAdminSecretsServiceTest {
         assertEquals(ORIGINAL_PASSWORD, current.getAdminUserPassword());
         assertNull(current.getAdminPasswordSecretArn());
         verify(runtime, never()).changeMasterPassword(any(), any(), any(), any(), any(), any(), any());
-        verify(runtime, never()).restoreMasterPassword(any(), any(), any(), any(), any(), any());
         verify(secrets, never()).deleteSecret(any(), any(), anyBoolean(), any());
     }
 
@@ -319,10 +323,6 @@ class RedshiftServerlessAdminSecretsServiceTest {
             backendPassword.set(invocation.getArgument(6, String.class));
             return null;
         }).when(runtime).changeMasterPassword(any(), any(), any(), any(), any(), any(), any());
-        doAnswer(invocation -> {
-            backendPassword.set(invocation.getArgument(5, String.class));
-            return null;
-        }).when(runtime).restoreMasterPassword(any(), any(), any(), any(), any(), any());
         AwsException failure = new AwsException("InvalidRequestException", "Secret has replicas", 400);
         doThrow(failure).when(secrets).deleteSecret(SECRET_ARN, null, true, REGION);
 
@@ -416,7 +416,7 @@ class RedshiftServerlessAdminSecretsServiceTest {
                 GENERATED_PASSWORD, "Restored456!");
         ArgumentCaptor<String> secretValue = ArgumentCaptor.forClass(String.class);
         verify(secrets).putSecretValue(eq(SECRET_ARN), secretValue.capture(), isNull(), isNull(), eq(REGION), any());
-        assertEquals("Restored456!", mapper.readTree(secretValue.getValue()).path("password").asText());
+        assertEquals("Restored456!", mapper.readTree(secretValue.getValue()).path("password").asString());
     }
 
     @Test

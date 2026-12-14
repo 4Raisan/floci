@@ -1,19 +1,18 @@
 package io.floci.aws.services.sqs;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
-import io.floci.aws.core.storage.HybridStorage;
-import io.floci.aws.core.storage.PersistentStorage;
-import io.floci.aws.core.storage.StorageBackend;
-import io.floci.aws.core.storage.WalStorage;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.services.sqs.GuardedMessageQueue.HandleResult;
 import io.floci.aws.services.sqs.GuardedMessageQueue.MessageCounts;
 import io.floci.aws.services.sqs.model.Message;
+import io.floci.aws.testing.StorageTestBackends;
+import io.floci.core.storage.HybridStorage;
+import io.floci.core.storage.StorageBackend;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -129,7 +128,7 @@ class SqsMessagePersistenceTest {
 
     @Test
     void legacyMessageWithoutDeliveryStateRemainsReadable() throws IOException {
-        ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule());
+        ObjectMapper mapper = JacksonConfig.jsonMapper();
         Message message = mapper.readValue("{\"messageId\":\"legacy\",\"body\":\"old body\",\"receiveCount\":0}", Message.class);
         assertEquals("old body", message.getBody());
         assertNull(message.getReceiptHandle());
@@ -140,15 +139,8 @@ class SqsMessagePersistenceTest {
 
     private Store open(String mode, Path directory) throws IOException {
         Files.createDirectories(directory);
-        StorageBackend<String, List<Message>> backend;
-        if ("wal".equals(mode)) {
-            backend = new WalStorage<>(directory.resolve("messages.json"), directory.resolve("messages.wal"),
-                    MESSAGES, Long.MAX_VALUE);
-        } else if ("hybrid".equals(mode)) {
-            backend = new HybridStorage<>(directory.resolve("messages.json"), MESSAGES, Long.MAX_VALUE);
-        } else {
-            backend = new PersistentStorage<>(directory.resolve("messages.json"), MESSAGES);
-        }
+        StorageBackend<String, List<Message>> backend = StorageTestBackends.create(
+                mode, directory.resolve("messages.json"), directory.resolve("messages.wal"), MESSAGES, Long.MAX_VALUE);
         backend.load();
         return new Store(directory, backend);
     }
@@ -175,11 +167,7 @@ class SqsMessagePersistenceTest {
 
         @Override
         public void close() {
-            if (backend instanceof WalStorage<String, List<Message>> wal) {
-                wal.shutdown();
-            } else if (backend instanceof HybridStorage<String, List<Message>> hybrid) {
-                hybrid.shutdown();
-            }
+            StorageTestBackends.close(backend);
         }
     }
 }

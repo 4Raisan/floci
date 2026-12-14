@@ -83,6 +83,12 @@ public class RegionResolver {
                 .orElseGet(() -> AwsRegions.partitionFor(defaultRegion));
     }
 
+    /**
+     * The Region a request's {@code Authorization} header names: its SigV4 credential scope's, or its SigV4a region
+     * set's. A header carrying a credential of another kind names none, so the request is served in the Region the
+     * filter that read that credential gave it ({@link #getRegion}): an Amazon Bedrock API key's, for one (see
+     * {@link AccountContextFilter}), which works only in the Region it was generated in.
+     */
     public String resolveRegion(HttpHeaders headers) {
         if (headers == null) {
             return defaultRegion;
@@ -91,6 +97,9 @@ public class RegionResolver {
         if (authorization != null
                 && authorization.trim().startsWith(SigV4aSignature.ALGORITHM + " ")) {
             return resolveRegionFromRegionSet(headers.getHeaderString("X-Amz-Region-Set"));
+        }
+        if (authorization != null && !authorization.isBlank() && !SigV4CredentialScope.hasCredential(authorization)) {
+            return getRegion();
         }
         return resolveRegionFromAuth(authorization);
     }
@@ -105,12 +114,12 @@ public class RegionResolver {
         if (authorizationHeader == null || authorizationHeader.isEmpty()) {
             return defaultRegion;
         }
+        if (!SigV4CredentialScope.hasCredential(authorizationHeader)) {
+            return defaultRegion;
+        }
         String region = SigV4CredentialScope.segment(authorizationHeader, SigV4CredentialScope.Segment.THIRD);
         if (region != null) {
             return withoutPseudoRegion(region);
-        }
-        if (!SigV4CredentialScope.hasCredential(authorizationHeader)) {
-            return defaultRegion;
         }
         Matcher matcher = CREDENTIAL_REGION_PATTERN.matcher(authorizationHeader);
         return matcher.find() ? withoutPseudoRegion(matcher.group(1)) : defaultRegion;
@@ -198,12 +207,12 @@ public class RegionResolver {
         if (authorizationHeader == null || authorizationHeader.isEmpty()) {
             return null;
         }
+        if (!SigV4CredentialScope.hasCredential(authorizationHeader)) {
+            return null;
+        }
         String region = SigV4CredentialScope.segment(authorizationHeader, SigV4CredentialScope.Segment.THIRD);
         if (region != null) {
             return withoutPseudoRegion(region);
-        }
-        if (!SigV4CredentialScope.hasCredential(authorizationHeader)) {
-            return null;
         }
         Matcher matcher = CREDENTIAL_REGION_PATTERN.matcher(authorizationHeader);
         return matcher.find() ? withoutPseudoRegion(matcher.group(1)) : null;
@@ -234,6 +243,25 @@ public class RegionResolver {
         return AwsRegions.isRegionId(label) ? label : null;
     }
 
+    /**
+     * The Region a regional service endpoint's host names, as {@code bedrock-runtime.us-west-2.amazonaws.com} and
+     * Floci's {@code bedrock-runtime.us-west-2.localhost.floci.io} do: its second label, when that is a published
+     * Region id. Null for a host naming none, as {@code localhost} does. A request carrying no SigV4 credential scope,
+     * such as one authenticated with a long-term Amazon Bedrock API key, has its endpoint's host to name its Region.
+     */
+    public String resolveRegionFromServiceHost(String host) {
+        if (host == null || host.isEmpty()) {
+            return null;
+        }
+        int port = host.lastIndexOf(':');
+        String[] labels = (port < 0 ? host : host.substring(0, port)).split("\\.");
+        if (labels.length < 3) {
+            return null;
+        }
+        String label = labels[1].toLowerCase(Locale.ROOT);
+        return AwsRegions.isRegionId(label) ? label : null;
+    }
+
     public String getDefaultRegion() {
         return defaultRegion;
     }
@@ -261,6 +289,14 @@ public class RegionResolver {
         return AwsPartitions.forRegion(region).map(AwsPartition::id).orElse(defaultPartition);
     }
 
+    /**
+     * Whether the ARN's partition is the one {@link #partitionForRegion} places its Region in, which is the
+     * partition {@link #buildArn} mints with: a Region no partition holds belongs to the deployment's own.
+     */
+    public boolean inRegionPartition(AwsArnUtils.Arn arn) {
+        return arn.partition().equals(partitionForRegion(arn.region()));
+    }
+
     private RequestContext requestContext() {
         return requestContextProxy.get();
     }
@@ -284,6 +320,15 @@ public class RegionResolver {
     }
 
     /**
+     * The Region the global services of the current request's partition live in ({@code us-east-1}
+     * in {@code aws}, {@code cn-northwest-1} in {@code aws-cn}), or of the deployment's partition
+     * outside a request.
+     */
+    public String getGlobalRegion() {
+        return AwsPartitions.byId(getPartition()).implicitGlobalRegion();
+    }
+
+    /**
      * Returns the region for the current request when called from a request context,
      * or the configured default region otherwise (async workers, startup, tests).
      */
@@ -299,6 +344,19 @@ public class RegionResolver {
             }
         }
         return defaultRegion;
+    }
+
+    /**
+     * The Region {@code arn} names: the default Region for a record stored without an ARN, or with one that names
+     * none, as records stored before their service kept them per Region are.
+     */
+    public String regionOf(String arn) {
+        return AwsArnUtils.regionIfArn(arn).orElseGet(this::getDefaultRegion);
+    }
+
+    /** Whether a resource whose ARN is {@code arn} is of the request's Region, as {@link #regionOf} reads it. */
+    public boolean inRequestRegion(String arn) {
+        return getRegion().equals(regionOf(arn));
     }
 
     /**

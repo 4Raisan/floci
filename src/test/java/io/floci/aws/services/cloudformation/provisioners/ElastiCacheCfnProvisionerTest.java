@@ -1,9 +1,8 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.elasticache.ElastiCacheMemcachedService;
@@ -15,8 +14,14 @@ import io.floci.aws.services.elasticache.model.CacheSubnetGroup;
 import io.floci.aws.services.elasticache.model.ElastiCacheUser;
 import io.floci.aws.services.elasticache.model.ElastiCacheUserGroup;
 import io.floci.aws.services.elasticache.model.Endpoint;
+import io.floci.aws.services.elasticache.model.ReplicationGroup;
+import io.floci.aws.services.elasticache.model.ReplicationGroupStatus;
+import io.floci.aws.testutil.LogCapture;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -41,7 +46,7 @@ import static org.mockito.Mockito.when;
 
 class ElastiCacheCfnProvisionerTest {
 
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
     private final ElastiCacheService cache = mock(ElastiCacheService.class);
     private final ElastiCacheMemcachedService memcached = mock(ElastiCacheMemcachedService.class);
     private final ElastiCacheCfnProvisioner provisioner = new ElastiCacheCfnProvisioner(cache, memcached);
@@ -50,14 +55,14 @@ class ElastiCacheCfnProvisionerTest {
         CloudFormationTemplateEngine engine = mock(CloudFormationTemplateEngine.class);
         when(engine.resolve(any())).thenAnswer(inv -> {
             JsonNode node = inv.getArgument(0);
-            return node == null ? null : node.asText();
+            return node == null ? null : JsonNodes.asText(node);
         });
         when(engine.resolveNode(any())).thenAnswer(inv -> inv.getArgument(0));
         when(engine.resolveStringList(any())).thenAnswer(inv -> {
             JsonNode node = inv.getArgument(0);
             List<String> values = new ArrayList<>();
             if (node != null && node.isArray()) {
-                node.forEach(item -> values.add(item.asText()));
+                node.forEach(item -> values.add(item.asString()));
             }
             return values;
         });
@@ -103,6 +108,148 @@ class ElastiCacheCfnProvisionerTest {
         assertEquals("cache.t3.micro", request.getValue().cacheNodeType());
         assertEquals(1, request.getValue().numCacheNodes());
         verify(memcached, never()).createCacheCluster(any());
+    }
+
+    private ReplicationGroup replicationGroup(String id, int numCacheClusters) {
+        ReplicationGroup group = new ReplicationGroup(id, "d", ReplicationGroupStatus.AVAILABLE, AuthMode.NO_AUTH,
+                new Endpoint("localhost", 6420), Instant.now(), 6420);
+        group.setNumCacheClusters(numCacheClusters);
+        return group;
+    }
+
+    @Test
+    void replicationGroupTakesLooseScalarsAndExposesItsEndpoints() throws Exception {
+        ReplicationGroup created = replicationGroup("app-redis", 2);
+        when(cache.createReplicationGroup(any(ElastiCacheService.CreateReplicationGroupRequest.class)))
+                .thenReturn(created);
+        when(cache.memberCacheClusters(created)).thenReturn(List.of(
+                new ElastiCacheService.MemberCacheCluster(created, "app-redis-001", 6420, true),
+                new ElastiCacheService.MemberCacheCluster(created, "app-redis-002", 6420, false)));
+        StackResource r = resource("AWS::ElastiCache::ReplicationGroup", "Redis");
+
+        // EngineVersion as a number, NumCacheClusters and AutomaticFailoverEnabled as strings
+        provisioner.provision(r, props("""
+                {"ReplicationGroupId":"app-redis","ReplicationGroupDescription":"d","Engine":"redis",
+                 "EngineVersion":7.1,"Port":6379,"CacheNodeType":"cache.t3.micro","NumCacheClusters":"2",
+                 "AutomaticFailoverEnabled":"false","SecurityGroupIds":["sg-1"],"CacheSubnetGroupName":"sng",
+                 "UserGroupIds":["users"],"TransitEncryptionEnabled":true}
+                """), ctx(null));
+
+        ArgumentCaptor<ElastiCacheService.CreateReplicationGroupRequest> request =
+                ArgumentCaptor.forClass(ElastiCacheService.CreateReplicationGroupRequest.class);
+        verify(cache).createReplicationGroup(request.capture());
+        ElastiCacheService.CreateReplicationGroupRequest sent = request.getValue();
+        assertEquals("app-redis", sent.replicationGroupId());
+        assertEquals("7.1", sent.engineVersion());
+        assertEquals(2, sent.numCacheClusters());
+        assertEquals(false, sent.automaticFailoverEnabled());
+        assertEquals(6379, sent.port());
+        assertEquals(true, sent.settings().transitEncryptionEnabled());
+        assertEquals(List.of("users"), sent.userGroupIds());
+        assertEquals(List.of("sg-1"), sent.securityGroupIds());
+        assertEquals("sng", sent.cacheSubnetGroupName());
+        assertEquals(AuthMode.NO_AUTH, sent.authMode());
+
+        assertEquals("app-redis", r.getPhysicalId());
+        assertEquals("localhost", r.getAttributes().get("PrimaryEndPoint.Address"));
+        assertEquals("6420", r.getAttributes().get("PrimaryEndPoint.Port"));
+        assertEquals("localhost", r.getAttributes().get("ReaderEndPoint.Address"));
+        assertEquals("6420", r.getAttributes().get("ReaderEndPoint.Port"));
+        assertEquals("localhost,localhost", r.getAttributes().get("ReadEndPoint.Addresses"));
+        assertEquals("6420,6420", r.getAttributes().get("ReadEndPoint.Ports"));
+        assertEquals(mapper.readTree("[\"6420\",\"6420\"]"), provisioner.attributeValue(
+                "AWS::ElastiCache::ReplicationGroup", "ReadEndPoint.Ports.List",
+                r.getAttributes().get("ReadEndPoint.Ports.List")));
+        assertNull(r.getAttributes().get("ConfigurationEndPoint.Address"));
+    }
+
+    @Test
+    void clusterModeReplicationGroupExposesOnlyTheConfigurationEndpoint() throws Exception {
+        ReplicationGroup created = replicationGroup("sharded", 1);
+        created.setClusterEnabled(true);
+        when(cache.createReplicationGroup(any(ElastiCacheService.CreateReplicationGroupRequest.class)))
+                .thenReturn(created);
+        StackResource r = resource("AWS::ElastiCache::ReplicationGroup", "Redis");
+
+        provisioner.provision(r, props("""
+                {"ReplicationGroupId":"sharded","ReplicationGroupDescription":"d","ClusterMode":"enabled",
+                 "NumNodeGroups":2}
+                """), ctx(null));
+
+        assertEquals("6420", r.getAttributes().get("ConfigurationEndPoint.Port"));
+        assertNull(r.getAttributes().get("PrimaryEndPoint.Address"));
+    }
+
+    @Test
+    void malformedReplicationGroupBooleanIsRejected() throws Exception {
+        StackResource r = resource("AWS::ElastiCache::ReplicationGroup", "Redis");
+        assertThrows(AwsException.class, () -> provisioner.provision(r, props("""
+                {"ReplicationGroupDescription":"d","AutomaticFailoverEnabled":"yes"}
+                """), ctx(null)));
+        verify(cache, never()).createReplicationGroup(any(ElastiCacheService.CreateReplicationGroupRequest.class));
+    }
+
+    private List<String> ignoredChangeWarnings(StackResource r, String props, String priorProps) {
+        return LogCapture.capture(ElastiCacheCfnProvisioner.class, () -> {
+            try {
+                provisioner.provision(r, props(props), ctx("app-redis", priorProps));
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        }).stream()
+                .map(LogCapture::formatted)
+                .filter(message -> message.contains("in-place modification is not supported"))
+                .toList();
+    }
+
+    @Test
+    void replicationGroupUpdateWithSameIdNamesTheChangesItIgnores() throws Exception {
+        ReplicationGroup existing = replicationGroup("app-redis", 1);
+        existing.setCacheNodeType("cache.t3.micro");
+        when(cache.getReplicationGroup("app-redis")).thenReturn(existing);
+        StackResource r = resource("AWS::ElastiCache::ReplicationGroup", "Redis");
+
+        List<String> warnings = ignoredChangeWarnings(r, """
+                {"ReplicationGroupId":"app-redis","ReplicationGroupDescription":"changed","CacheNodeType":"cache.t3.small",
+                 "NumCacheClusters":"1"}
+                """, """
+                {"ReplicationGroupId":"app-redis","ReplicationGroupDescription":"d","CacheNodeType":"cache.t3.micro",
+                 "NumCacheClusters":"1"}
+                """);
+
+        verify(cache, never()).createReplicationGroup(any(ElastiCacheService.CreateReplicationGroupRequest.class));
+        assertEquals("app-redis", r.getPhysicalId());
+        assertEquals("6420", r.getAttributes().get("PrimaryEndPoint.Port"));
+        assertEquals(List.of("ElastiCache replication group app-redis: in-place modification is not supported, "
+                + "changes to ReplicationGroupDescription, CacheNodeType are ignored"), warnings);
+    }
+
+    @Test
+    void replicationGroupUpdateWithoutChangesWarnsNothing() throws Exception {
+        ReplicationGroup existing = replicationGroup("app-redis", 1);
+        existing.setCacheNodeType("cache.t3.micro");
+        existing.setEngineVersion("7.1");
+        existing.getUserGroupIds().add("users");
+        when(cache.getReplicationGroup("app-redis")).thenReturn(existing);
+        String template = """
+                {"ReplicationGroupId":"app-redis","ReplicationGroupDescription":"d","CacheNodeType":"cache.t3.micro",
+                 "EngineVersion":7.1,"NumCacheClusters":"1","UserGroupIds":["Users"],"Tags":[{"Key":"a","Value":"b"}]}
+                """;
+
+        List<String> warnings = ignoredChangeWarnings(resource("AWS::ElastiCache::ReplicationGroup", "Redis"),
+                template, template);
+
+        assertEquals(List.of(), warnings);
+    }
+
+    @Test
+    void replicationGroupDeleteToleratesAGroupAlreadyGone() {
+        doThrow(new AwsException("ReplicationGroupNotFoundFault", "gone", 404))
+                .when(cache).deleteReplicationGroup("app-redis");
+
+        provisioner.delete("AWS::ElastiCache::ReplicationGroup", "app-redis", "us-east-1");
+
+        verify(cache).deleteReplicationGroup("app-redis");
     }
 
     @Test
@@ -492,15 +639,21 @@ class ElastiCacheCfnProvisionerTest {
         verify(cache).setUserGroupMembers(eq("team"), eq(List.of("d", "new")), eq("redis"));
     }
 
+    /** UserName is "Update requires: Replacement", and a custom-named replacement under the same UserId is refused. */
     @Test
-    void userNameChangeIsRejectedBecauseItIsCreateOnly() throws Exception {
-        ElastiCacheUser existing = new ElastiCacheUser("app", "old-name", AuthMode.NO_AUTH, List.of(), "on ~* +@all",
-                "redis", "active", Instant.now());
-        when(cache.getUser("app")).thenReturn(existing);
+    void userNameChangeUnderTheSameUserIdIsRefusedAsACustomNamedReplacement() throws Exception {
+        when(cache.getUser("app")).thenReturn(new ElastiCacheUser("app", "old-name", AuthMode.NO_AUTH, List.of(),
+                "on ~* +@all", "redis", "active", Instant.now()));
         StackResource r = resource("AWS::ElastiCache::User", "AppUser");
+        ObjectNode renamed = props("{\"UserId\":\"app\",\"UserName\":\"new-name\",\"Engine\":\"redis\"}");
+        ProvisionContext update = ctx("app", "{\"UserId\":\"app\",\"UserName\":\"old-name\",\"Engine\":\"redis\"}");
 
-        assertThrows(AwsException.class, () -> provisioner.provision(r,
-                props("{\"UserId\":\"app\",\"UserName\":\"new-name\",\"Engine\":\"redis\"}"), ctx("app")));
+        for (ProvisionContext context : List.of(update, ctx("app"))) {
+            AwsException e = assertThrows(AwsException.class, () -> provisioner.provision(r, renamed, context));
+
+            assertEquals("ValidationError", e.getErrorCode());
+            assertTrue(e.getMessage().contains("custom-named"), e.getMessage());
+        }
         verify(cache, never()).modifyUser(any(), any(), any(), any(), any(), any());
     }
 

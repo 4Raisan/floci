@@ -1,7 +1,6 @@
 package io.floci.aws.services.cloudwatch.metrics;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.dataformat.cbor.CBORFactory;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.testing.RestAssuredJsonUtils;
 import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.response.Response;
@@ -21,13 +20,14 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.nullValue;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
  * CloudWatch JSON 1.0 requests name their operation with either target prefix: the
  * {@code GraniteServiceVersion20100801.} prefix of the AWS SDKs, or the
  * {@code CloudWatchVersion20130116.} prefix of the CloudWatch console's API. The console prefix
- * reaches the same metrics and alarms for four operations and the request members the handler
+ * reaches the same metrics and alarms for five operations and the request members the handler
  * honours for them. It refuses the other operations, other members that are set, and a
  * {@code DescribeAlarms} answer listing an alarm defined with {@code Metrics}, which the handler
  * would otherwise ignore or answer in a shape the console's API does not have; top-level
@@ -93,6 +93,38 @@ class CloudWatchJsonTargetIntegrationTest {
     }
 
     @Test
+    void consoleDescribeAlarmsPagesWithMaxRecordsAndNextToken() {
+        String prefix = "json-target-" + UUID.randomUUID();
+        putAlarm(prefix + "-a");
+        putAlarm(prefix + "-b");
+        try {
+            String token = json(CONSOLE_TARGET, "DescribeAlarms",
+                    "{\"AlarmNamePrefix\":\"" + prefix + "\",\"MaxRecords\":1}")
+                    .then().statusCode(200).body("MetricAlarms.AlarmName", contains(prefix + "-a"))
+                    .extract().path("NextToken");
+            json(CONSOLE_TARGET, "DescribeAlarms",
+                    "{\"AlarmNamePrefix\":\"" + prefix + "\",\"MaxRecords\":1,\"NextToken\":\"" + token + "\"}")
+                    .then().statusCode(200).body("MetricAlarms.AlarmName", contains(prefix + "-b"))
+                    .body("NextToken", nullValue());
+        } finally {
+            json(CURRENT_TARGET, "DeleteAlarms", "{\"AlarmNames\":[\"" + prefix + "-a\",\"" + prefix + "-b\"]}")
+                    .then().statusCode(200);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', textBlock = """
+            GraniteServiceVersion20100801. | {}
+            GraniteServiceVersion20100801. | []
+            CloudWatchVersion20130116.     | {}
+            CloudWatchVersion20130116.     | []
+            """)
+    void describeAlarmsRefusesANextTokenThatIsNotAString(String prefix, String token) {
+        json(prefix, "DescribeAlarms", "{\"NextToken\":" + token + "}")
+                .then().statusCode(400).body("__type", equalTo("MalformedInput"));
+    }
+
+    @Test
     void deleteAlarmsThroughTheConsoleTargetRemovesTheAlarm() {
         String alarm = "json-target-" + UUID.randomUUID();
         putAlarm(alarm);
@@ -130,7 +162,6 @@ class CloudWatchJsonTargetIntegrationTest {
 
     @ParameterizedTest
     @CsvSource(delimiter = '|', textBlock = """
-            PutMetricData       | {"Namespace":"Example/JsonTarget","MetricData":[{"MetricName":"Requests","Value":1}]}
             SetAlarmState       | {"AlarmName":"json-target-none","StateValue":"OK","StateReason":"test"}
             PutDashboard        | {"DashboardName":"json-target-none","DashboardBody":"{}"}
             ListTagsForResource | {"ResourceARN":"arn:aws:cloudwatch:us-east-1:000000000000:alarm:json-target-none"}
@@ -255,19 +286,19 @@ class CloudWatchJsonTargetIntegrationTest {
         byte[] response = given().contentType("application/x-amz-cbor-1.1")
                 .header("Authorization", AUTHORIZATION)
                 .header("X-Amz-Target", CONSOLE_TARGET + "ListMetrics")
-                .body(new ObjectMapper(new CBORFactory()).writeValueAsBytes(Map.of()))
+                .body(JacksonConfig.cborMapper().writeValueAsBytes(Map.of()))
                 .post("/").then().statusCode(404).contentType("application/x-amz-cbor-1.1")
                 .extract().asByteArray();
 
         assertEquals("UnknownOperationException",
-                new ObjectMapper(new CBORFactory()).readTree(response).path("__type").asText());
+                JacksonConfig.cborMapper().readTree(response).path("__type").asString());
     }
 
     @Test
     void smithyRpcV2CannotNameTheConsoleService() throws Exception {
         given().contentType("application/cbor").header("smithy-protocol", "rpc-v2-cbor")
                 .header("Authorization", AUTHORIZATION)
-                .body(new ObjectMapper(new CBORFactory()).writeValueAsBytes(Map.of()))
+                .body(JacksonConfig.cborMapper().writeValueAsBytes(Map.of()))
                 .post("/service/CloudWatchVersion20130116/operation/ListMetrics")
                 .then().statusCode(404);
     }

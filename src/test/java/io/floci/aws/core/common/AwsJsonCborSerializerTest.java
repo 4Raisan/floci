@@ -1,12 +1,13 @@
 package io.floci.aws.core.common;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.dataformat.cbor.CBORFactory;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.util.Set;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -47,8 +48,8 @@ class AwsJsonCborSerializerTest {
     private static final int CBOR_MAJOR_UNSIGNED_INT = 0; // major type 0
     private static final int CBOR_MAJOR_FLOAT = 7;         // major type 7 (0xF9/0xFA/0xFB)
 
-    private final ObjectMapper jsonMapper = new ObjectMapper();
-    private final ObjectMapper cborMapper = new ObjectMapper(new CBORFactory());
+    private final ObjectMapper jsonMapper = JacksonConfig.jsonMapper();
+    private final ObjectMapper cborMapper = JacksonConfig.cborMapper();
 
     /** Counts occurrences of the tag(1) marker byte in the encoded output. */
     private static int countTag1(byte[] bytes) {
@@ -283,5 +284,20 @@ class AwsJsonCborSerializerTest {
 
     private static boolean contains(byte[] bytes, byte target) {
         return indexOf(bytes, target) >= 0;
+    }
+
+    @Test
+    void binaryNodeIsWrittenAsCborByteStringInBothDialects() throws Exception {
+        byte[] blob = {0x00, 0x01, (byte) 0xFF, 'a', 'b'};
+        ObjectNode node = jsonMapper.createObjectNode();
+        node.putObject("TranslatedDocument").put("Content", blob);
+
+        for (byte[] encoded : new byte[][] {
+                AwsJsonCborController.nodeToSmithyCbor(node),
+                AwsJsonCborController.nodeToLegacyCbor(node)}) {
+            JsonNode content = cborMapper.readTree(encoded).path("TranslatedDocument").path("Content");
+            assertTrue(content.isBinary(), "blob must be a CBOR byte string (major type 2), not text");
+            assertArrayEquals(blob, content.binaryValue());
+        }
     }
 }

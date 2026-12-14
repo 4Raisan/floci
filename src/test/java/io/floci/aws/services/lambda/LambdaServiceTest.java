@@ -1,12 +1,11 @@
 package io.floci.aws.services.lambda;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.InMemoryStorage;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.lambda.model.EventSourceMapping;
 import io.floci.aws.services.lambda.model.LambdaAlias;
@@ -18,8 +17,15 @@ import io.floci.aws.services.lambda.zip.ZipExtractor;
 import io.floci.aws.services.s3.S3Service;
 import io.floci.aws.services.s3.model.S3Object;
 import io.floci.aws.services.s3.model.S3ObjectUpdatedEvent;
+import io.floci.aws.testing.InMemoryStorageFactory;
+import io.floci.aws.testing.LambdaCodeFixtures;
+import io.floci.aws.testing.ParallelLocks;
+import io.floci.core.storage.InMemoryStorage;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -59,6 +65,7 @@ import static io.floci.aws.testing.ThreadStates.awaitBlockedOrDone;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
+@ResourceLock(value = ParallelLocks.PORTS, mode = ResourceAccessMode.READ)
 class LambdaServiceTest {
 
     private static final String REGION = "us-east-1";
@@ -1171,14 +1178,26 @@ class LambdaServiceTest {
     @Test
     void createFunctionRejectsOversizedDirectZipUploadWithAwsError() {
         Map<String, Object> request = baseRequest("oversized-zip");
-        byte[] oversized = new byte[(int) ZipExtractor.DIRECT_UPLOAD_MAX_COMPRESSED_BYTES + 1];
-        request.put("Code", Map.of("ZipFile", Base64.getEncoder().encodeToString(oversized)));
+        // Zero bytes, one more than the limit allows, as Base64: refused from its length, before it is decoded.
+        long chunks = ZipExtractor.DIRECT_UPLOAD_MAX_COMPRESSED_BYTES / 3 + 1;
+        request.put("Code", Map.of("ZipFile", "A".repeat((int) (chunks * 4))));
 
         AwsException error = assertThrows(AwsException.class,
                 () -> service.createFunction(REGION, request));
 
         assertEquals("RequestEntityTooLargeException", error.getErrorCode());
         assertEquals(413, error.getHttpStatus());
+    }
+
+    @Test
+    void anUploadsDecodedLengthIsReadFromItsBase64LengthPaddedOrNot() {
+        assertEquals(0, LambdaService.decodedLength(""));
+        assertEquals(3, LambdaService.decodedLength("AAAA"));
+        assertEquals(4, LambdaService.decodedLength("AAAAAA=="));
+        assertEquals(4, LambdaService.decodedLength("AAAAAA"));
+        assertEquals(5, LambdaService.decodedLength("AAAAAAA="));
+        byte[] limit = new byte[1024];
+        assertEquals(limit.length, LambdaService.decodedLength(Base64.getEncoder().encodeToString(limit)));
     }
 
     @Test
@@ -1255,8 +1274,8 @@ class LambdaServiceTest {
             "/proc/1/root/var/run",
             "/proc/self/root/var/run/docker.sock"
     })
-    void hotReload_withoutAllowListRejectsDirectoriesThatCanHoldTheDockerSocket(String s3Key) {
-        LambdaService svc = serviceWithHotReload(true, null);
+    void hotReload_rejectsDirectoriesThatCanHoldTheDockerSocketEvenUnderAnAllowListOfRoot(String s3Key) {
+        LambdaService svc = serviceWithHotReload(true, List.of("/"));
         Map<String, Object> req = baseRequest("hr-socket");
         req.put("Code", Map.of("S3Bucket", "hot-reload", "S3Key", s3Key));
 
@@ -1268,8 +1287,8 @@ class LambdaServiceTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"/var/lib/app", "/varnish", "/running", "/process/code", "/tmp/my-fn", "/home/ci/code"})
-    void hotReload_withoutAllowListStillAcceptsOrdinaryCodeDirectories(String s3Key) {
-        LambdaService svc = serviceWithHotReload(true, null);
+    void hotReload_anAllowListOfRootStillAcceptsOrdinaryCodeDirectories(String s3Key) {
+        LambdaService svc = serviceWithHotReload(true, List.of("/"));
         Map<String, Object> req = baseRequest("hr-ordinary");
         req.put("Code", Map.of("S3Bucket", "hot-reload", "S3Key", s3Key));
 
@@ -1277,19 +1296,58 @@ class LambdaServiceTest {
     }
 
     @Test
-    void hotReload_anExplicitAllowListIsTheOperatorsChoiceAndOverridesTheSocketGuard() {
+    void hotReload_anAllowListInsideRunDoesNotOpenIt() {
         LambdaService svc = serviceWithHotReload(true, List.of("/run/my-code"));
         Map<String, Object> req = baseRequest("hr-explicit");
         req.put("Code", Map.of("S3Bucket", "hot-reload", "S3Key", "/run/my-code/app"));
 
-        assertEquals("/run/my-code/app", svc.createFunction(REGION, req).getHotReloadHostPath());
+        AwsException ex = assertThrows(AwsException.class, () -> svc.createFunction(REGION, req));
+
+        assertEquals("InvalidParameterValueException", ex.getErrorCode());
+        assertTrue(ex.getMessage().contains("Docker socket"), ex.getMessage());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"/tmp/my-fn", "/home/ci/code", "/etc", "/home/user/.ssh", "/var/run"})
+    void hotReload_withoutAnAllowListRefusesEveryPath(String s3Key) {
+        LambdaService svc = serviceWithHotReload(true, null);
+        Map<String, Object> req = baseRequest("hr-no-allow-list");
+        req.put("Code", Map.of("S3Bucket", "hot-reload", "S3Key", s3Key));
+
+        AwsException ex = assertThrows(AwsException.class, () -> svc.createFunction(REGION, req), s3Key);
+
+        assertEquals("InvalidParameterValueException", ex.getErrorCode());
+        assertTrue(ex.getMessage().contains("FLOCI_SERVICES_LAMBDA_HOT_RELOAD_ALLOWED_PATHS"), ex.getMessage());
+    }
+
+    @Test
+    void hotReload_anEmptyAllowListRefusesEveryPathToo() {
+        LambdaService svc = serviceWithHotReload(true, List.of());
+        Map<String, Object> req = baseRequest("hr-empty-allow-list");
+        req.put("Code", Map.of("S3Bucket", "hot-reload", "S3Key", "/tmp/my-fn"));
+
+        AwsException ex = assertThrows(AwsException.class, () -> svc.createFunction(REGION, req));
+
+        assertTrue(ex.getMessage().contains("FLOCI_SERVICES_LAMBDA_HOT_RELOAD_ALLOWED_PATHS"), ex.getMessage());
+    }
+
+    @Test
+    void hotReload_updateFunctionCodeWithoutAnAllowListIsRefusedAndKeepsTheCode() {
+        LambdaService svc = serviceWithHotReload(true, null);
+        svc.createFunction(REGION, baseRequest("hr-update-no-allow-list"));
+
+        AwsException ex = assertThrows(AwsException.class, () -> svc.updateFunctionCode(REGION,
+                "hr-update-no-allow-list", Map.of("S3Bucket", "hot-reload", "S3Key", "/tmp/v2")));
+
+        assertEquals("InvalidParameterValueException", ex.getErrorCode());
+        assertFalse(svc.getFunction(REGION, "hr-update-no-allow-list").isHotReload());
     }
 
     @Test
     void hotReload_dockerHostPathIsAlwaysPosixSeparated() {
-        assertEquals("/home/ci/code/lib", LambdaService.toDockerHostPath(Path.of("/home/ci/code/lib")));
-        assertEquals("/home", LambdaService.toDockerHostPath(Path.of("/home")));
-        assertEquals("/", LambdaService.toDockerHostPath(Path.of("/")));
+        assertEquals("/home/ci/code/lib", HotReloadPathPolicy.toDockerHostPath(Path.of("/home/ci/code/lib")));
+        assertEquals("/home", HotReloadPathPolicy.toDockerHostPath(Path.of("/home")));
+        assertEquals("/", HotReloadPathPolicy.toDockerHostPath(Path.of("/")));
     }
 
     @Test
@@ -1332,7 +1390,7 @@ class LambdaServiceTest {
 
     @Test
     void hotReload_happyPath_setsHostPathAndClearsCodeLocalPath() {
-        LambdaService svc = serviceWithHotReload(true, null);
+        LambdaService svc = serviceWithHotReload(true, List.of("/tmp"));
         Map<String, Object> req = baseRequest("hr-fn");
         req.put("Code", Map.of("S3Bucket", "hot-reload", "S3Key", "/tmp/my-fn"));
         LambdaFunction fn = svc.createFunction(REGION, req);
@@ -1353,7 +1411,7 @@ class LambdaServiceTest {
 
     @Test
     void hotReload_updateFunctionCode_setsNewHostPath() {
-        LambdaService svc = serviceWithHotReload(true, null);
+        LambdaService svc = serviceWithHotReload(true, List.of("/tmp"));
         svc.createFunction(REGION, baseRequest("hr-update"));
 
         LambdaFunction updated = svc.updateFunctionCode(REGION, "hr-update",
@@ -1365,7 +1423,7 @@ class LambdaServiceTest {
     @Test
     void hotReload_convertFromS3Backed_clearsBucketAndKey() {
         // Clear the previous S3 location so reactive sync cannot overwrite the bind-mounted code.
-        LambdaService svc = serviceWithHotReload(true, null);
+        LambdaService svc = serviceWithHotReload(true, List.of("/tmp"));
         Map<String, Object> req = baseRequest("hr-convert");
         req.put("Code", Map.of("S3Bucket", "my-code-bucket", "S3Key", "fn.zip"));
         // createFunction with a non-existent S3 bucket will fail inside extractZipCodeFromS3
@@ -1385,7 +1443,7 @@ class LambdaServiceTest {
 
     @Test
     void requiredPackageStorageFailurePreservesHotReloadState() {
-        LambdaService svc = serviceWithHotReload(true, null, ZipExtractor.DEFAULT_MAX_ENTRIES, "kubernetes");
+        LambdaService svc = serviceWithHotReload(true, List.of("/tmp"), ZipExtractor.DEFAULT_MAX_ENTRIES, "kubernetes");
         String name = "hot-reload-storage-failure";
         Map<String, Object> request = baseRequest(name);
         request.put("Code", Map.of("S3Bucket", "hot-reload", "S3Key", "/tmp/host-code"));
@@ -1408,7 +1466,7 @@ class LambdaServiceTest {
 
     @Test
     void hotReload_zipDeploymentConvertsToManagedCodeAndPreservesPublishedVersions() throws Exception {
-        LambdaService svc = serviceWithHotReload(true, null);
+        LambdaService svc = serviceWithHotReload(true, List.of("/tmp"));
         String name = "hr-managed-deployment";
         Map<String, Object> request = baseRequest(name);
         request.put("Architectures", List.of("x86_64"));
@@ -1866,6 +1924,33 @@ class LambdaServiceTest {
     }
 
     @Test
+    void createFunctionUrlConfigRequiresAnAuthType() {
+        // Catches: a URL created without an AuthType getting NONE, which an IAM condition on
+        // lambda:FunctionUrlAuthType never saw; botocore marks AuthType required on create.
+        AwsException error = assertThrows(AwsException.class,
+                () -> service.createFunctionUrlConfig(REGION, "any-fn", null, Map.of()));
+
+        assertEquals("ValidationException", error.getErrorCode());
+        assertEquals("1 validation error detected: Value null at 'authType' failed to satisfy constraint: "
+                + "Member must not be null", error.getMessage());
+    }
+
+    @Test
+    void updateFunctionUrlConfig_nullAuthType_keepsTheUrlsAuthType() {
+        // Catches: an explicit null AuthType clearing the URL's auth type, which its invocation check then cannot read
+        service.createFunction(REGION, baseRequest("url-null-auth-fn"));
+        LambdaUrlConfig seeded = new LambdaUrlConfig();
+        seeded.setAuthType("AWS_IAM");
+        service.getFunction(REGION, "url-null-auth-fn").setUrlConfig(seeded);
+        Map<String, Object> request = new HashMap<>();
+        request.put("AuthType", null);
+
+        service.updateFunctionUrlConfig(REGION, "url-null-auth-fn", null, request);
+
+        assertEquals("AWS_IAM", service.getFunctionUrlConfig(REGION, "url-null-auth-fn", null).getAuthType());
+    }
+
+    @Test
     void getAndDeleteFunctionUrlConfig_rejectMalformedQualifier() {
         // Catches: Get/DeleteFunctionUrlConfig skipping the FunctionUrlQualifier constraint that Create/Update enforce
         AwsException numeric = assertThrows(AwsException.class,
@@ -1891,6 +1976,17 @@ class LambdaServiceTest {
 
         assertEquals("ValidationException", error.getErrorCode());
         assertNull(service.getFunction(REGION, "update-desc-fn").getDescription());
+    }
+
+    @Test
+    void createFunctionRejectsInvalidMemoryBeforeStoringFunction() {
+        for (Object invalid : List.of("abc", 16, 10241, 4294967552L, 256.5)) {
+            Map<String, Object> request = baseRequest("invalid-memory-create");
+            request.put("MemorySize", invalid);
+            AwsException error = assertThrows(AwsException.class, () -> service.createFunction(REGION, request));
+            assertEquals("InvalidParameterValueException", error.getErrorCode());
+            assertThrows(AwsException.class, () -> service.getFunction(REGION, "invalid-memory-create"));
+        }
     }
 
     @Test
@@ -2477,7 +2573,7 @@ class LambdaServiceTest {
 
     @Test
     void anS3PackageOverTheCompressedLimitGetsTheExtractionError() {
-        S3Service s3 = mock(S3Service.class);
+        S3Service s3 = singleAccountS3();
         LambdaService s3Backed = s3BackedService(s3, mock(WarmPool.class), new ZipExtractor());
         long size = 250L * 1024 * 1024 + 1;
         when(s3.openObject("code-bucket", "function.zip", null)).thenReturn(new S3Service.ObjectRead(
@@ -2491,6 +2587,44 @@ class LambdaServiceTest {
         assertEquals("InvalidParameterValueException", e.getErrorCode());
         assertEquals("Failed to extract deployment package: ZIP archive exceeds the 262144000 byte compressed limit: "
                 + size, e.getMessage());
+    }
+
+    @Test
+    void lambdaPackagesStayReadableWithoutLeavingCustomerBuckets(@TempDir Path directory) throws Exception {
+        StorageFactory s3Storage = new InMemoryStorageFactory("000000000000");
+        EmulatorConfig s3Config = mock(EmulatorConfig.class, RETURNS_DEEP_STUBS);
+        when(s3Config.storage().persistentPath()).thenReturn(directory.toString());
+        when(s3Config.storage().services().s3().mode()).thenReturn(Optional.of("memory"));
+        S3Service s3 = new S3Service(s3Storage, s3Config, null, null, null, null, null,
+                new RegionResolver(REGION, "000000000000"), JacksonConfig.jsonMapper(), null);
+        s3.createBucket("customer-code", REGION);
+        LambdaService backed = s3BackedService(s3, mock(WarmPool.class), new ZipExtractor());
+        String zip = createZipBase64("index.js");
+        Map<String, Object> firstRequest = baseRequest("tasks-first-" + UUID.randomUUID());
+        firstRequest.put("Code", Map.of("ZipFile", zip));
+        Map<String, Object> secondRequest = baseRequest("tasks-second-" + UUID.randomUUID());
+        secondRequest.put("Code", Map.of("ZipFile", zip));
+
+        LambdaFunction first = backed.createFunction(REGION, firstRequest);
+        LambdaFunction second = backed.createFunction(REGION, secondRequest);
+        String bucket = LambdaService.tasksBucketName(REGION);
+        assertEquals(List.of("customer-code"), s3.listBuckets().stream().map(b -> b.getName()).toList());
+        assertArrayEquals(Base64.getDecoder().decode(zip),
+                s3.getObject(bucket, LambdaService.codeObjectKey(first)).getData());
+
+        backed.deleteFunction(REGION, first.getFunctionName());
+        assertArrayEquals(Base64.getDecoder().decode(zip),
+                s3.getObject(bucket, LambdaService.codeObjectKey(second)).getData());
+        backed.deleteFunction(REGION, second.getFunctionName());
+        assertTrue(s3.listObjects(bucket, "", null, 100).isEmpty());
+        assertEquals(List.of("customer-code"), s3.listBuckets().stream().map(b -> b.getName()).toList());
+    }
+
+    /** An S3 mock where one account owns every bucket, so a function and the upload name the same bucket. */
+    private static S3Service singleAccountS3() {
+        S3Service s3 = mock(S3Service.class);
+        when(s3.getBucketOwnerAccountId(anyString())).thenReturn("000000000000");
+        return s3;
     }
 
     private static LambdaService s3BackedService(S3Service s3, WarmPool warmPool, ZipExtractor extractor) {
@@ -2508,7 +2642,7 @@ class LambdaServiceTest {
                 warmPool, new CodeStore(Path.of("target/test-data/lambda-code")), extractor, config,
                 new RegionResolver(REGION, "000000000000"), null, aliasStore,
                 new LambdaTargetResolver(functionStore, aliasStore), s3, null, null, null, null,
-                storageFactory, null, null, null, null, new ObjectMapper());
+                storageFactory, null, null, null, null, JacksonConfig.jsonMapper());
     }
 
     /** What S3 in memory mode returns: the body is already in the heap. */
@@ -2520,7 +2654,7 @@ class LambdaServiceTest {
 
     @Test
     void reactiveSyncHoldsThePublicationLockThroughExtraction() throws Exception {
-        S3Service s3 = mock(S3Service.class);
+        S3Service s3 = singleAccountS3();
         WarmPool warmPool = mock(WarmPool.class);
         ZipExtractor extractor = spy(new ZipExtractor());
         LambdaService syncingService = s3BackedService(s3, warmPool, extractor);
@@ -2567,7 +2701,7 @@ class LambdaServiceTest {
 
     @Test
     void reactiveSyncDisabled_leavesTheFunctionOnItsDeployedCode() throws Exception {
-        S3Service s3 = mock(S3Service.class);
+        S3Service s3 = singleAccountS3();
         WarmPool warmPool = mock(WarmPool.class);
         LambdaService syncingService = s3BackedService(s3, warmPool, new ZipExtractor(),
                 reactiveS3SyncConfig(false, false));
@@ -2586,7 +2720,7 @@ class LambdaServiceTest {
 
     @Test
     void asyncReactiveSync_returnsBeforeTheRedeployAndReportsInProgressUntilItFinishes() throws Exception {
-        S3Service s3 = mock(S3Service.class);
+        S3Service s3 = singleAccountS3();
         WarmPool warmPool = mock(WarmPool.class);
         ZipExtractor extractor = spy(new ZipExtractor());
         LambdaService syncingService = s3BackedService(s3, warmPool, extractor, reactiveS3SyncConfig(true, true));
@@ -2618,7 +2752,7 @@ class LambdaServiceTest {
 
     @Test
     void asyncReactiveSync_coalescesUploadsThatArriveWhileOneIsRunning() throws Exception {
-        S3Service s3 = mock(S3Service.class);
+        S3Service s3 = singleAccountS3();
         WarmPool warmPool = mock(WarmPool.class);
         ZipExtractor extractor = spy(new ZipExtractor());
         LambdaService syncingService = s3BackedService(s3, warmPool, extractor, reactiveS3SyncConfig(true, true));
@@ -2656,7 +2790,7 @@ class LambdaServiceTest {
 
     @Test
     void asyncReactiveSync_deploysAnUploadToANewSourceWhileTheOldOneIsStillQueued() throws Exception {
-        S3Service s3 = mock(S3Service.class);
+        S3Service s3 = singleAccountS3();
         WarmPool warmPool = mock(WarmPool.class);
         LambdaService syncingService = s3BackedService(s3, warmPool, new ZipExtractor(),
                 reactiveS3SyncConfig(true, true));
@@ -2686,7 +2820,7 @@ class LambdaServiceTest {
 
     @Test
     void failedReactiveSync_reportsFailedUntilTheNextCodeUpdate() throws Exception {
-        S3Service s3 = mock(S3Service.class);
+        S3Service s3 = singleAccountS3();
         WarmPool warmPool = mock(WarmPool.class);
         LambdaService syncingService = s3BackedService(s3, warmPool, new ZipExtractor(),
                 reactiveS3SyncConfig(true, false));
@@ -2705,7 +2839,7 @@ class LambdaServiceTest {
 
     @Test
     void failedReactiveSync_isClearedByAConfigurationUpdate() throws Exception {
-        S3Service s3 = mock(S3Service.class);
+        S3Service s3 = singleAccountS3();
         LambdaService syncingService = s3BackedService(s3, mock(WarmPool.class), new ZipExtractor(),
                 reactiveS3SyncConfig(true, false));
         LambdaFunction latest = functionWhoseLastSyncFailed(syncingService, s3);
@@ -2863,14 +2997,8 @@ class LambdaServiceTest {
                 .map(LambdaFunction::getVersion).collect(Collectors.toSet()));
     }
 
-    private static String zipWithBody(String body) throws Exception {
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        try (ZipOutputStream zos = new ZipOutputStream(baos)) {
-            zos.putNextEntry(new ZipEntry("index.js"));
-            zos.write((body + "\n").getBytes(StandardCharsets.UTF_8));
-            zos.closeEntry();
-        }
-        return Base64.getEncoder().encodeToString(baos.toByteArray());
+    private static String zipWithBody(String body) {
+        return LambdaCodeFixtures.nodeJsZipBase64(body + "\n");
     }
 
     @Test

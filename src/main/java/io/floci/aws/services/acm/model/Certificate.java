@@ -25,6 +25,8 @@ public class Certificate {
     private CertificateStatus status;
     private CertificateType type;
     private ValidationMethod validationMethod;
+    /** The service that manages the certificate, {@code CLOUDFRONT} for one a distribution tenant requested. */
+    private String managedBy;
     private Instant createdAt;
     private Instant issuedAt;
     private Instant importedAt;
@@ -36,7 +38,7 @@ public class Certificate {
     private KeyAlgorithm keyAlgorithm;
     private String signatureAlgorithm;
     private List<String> inUseBy;
-    private Map<String, String> tags;
+    private volatile Map<String, String> tags;
     private String certificateBody;
     private String privateKey;
     private String certificateChain;
@@ -91,6 +93,14 @@ public class Certificate {
 
     public void setType(CertificateType type) {
         this.type = type;
+    }
+
+    public String getManagedBy() {
+        return managedBy;
+    }
+
+    public void setManagedBy(String managedBy) {
+        this.managedBy = managedBy;
     }
 
     public ValidationMethod getValidationMethod() {

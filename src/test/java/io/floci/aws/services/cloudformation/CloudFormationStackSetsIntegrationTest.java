@@ -1,11 +1,13 @@
 package io.floci.aws.services.cloudformation;
 
 import io.floci.aws.testing.CfnStackWaits;
+import io.floci.aws.testing.SqsQueueAssertions;
 import io.quarkus.test.junit.QuarkusTest;
 import org.junit.jupiter.api.Test;
 
 import java.util.UUID;
 
+import static io.floci.aws.testing.StackSetErrors.assertNotFound;
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
@@ -66,17 +68,7 @@ class CloudFormationStackSetsIntegrationTest {
     }
 
     private void assertQueueAbsent(String account, String queueName) {
-        given()
-            .contentType("application/x-www-form-urlencoded")
-            .formParam("Action", "GetQueueUrl")
-            .formParam("QueueName", queueName)
-            .header("Authorization", auth(account, "sqs"))
-        .when().post("/")
-        .then()
-            .statusCode(400)
-            // Query protocol renders the XML ErrorResponse with the legacy Query code;
-            // QueueDoesNotExist is its JSON-protocol __type equivalent (see AwsException).
-            .body(containsString("AWS.SimpleQueueService.NonExistentQueue"));
+        SqsQueueAssertions.assertQueueAbsent(queueName, auth(account, "sqs"));
     }
 
     @Test
@@ -540,14 +532,11 @@ class CloudFormationStackSetsIntegrationTest {
         String queue = "errq-" + UUID.randomUUID().toString().substring(0, 8);
 
         // Describe a non-existent stack set → StackSetNotFoundException.
-        given()
+        assertNotFound(given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStackSet")
             .formParam("StackSetName", "does-not-exist-" + setName)
-            .header("Authorization", auth(ADMIN, "cloudformation"))
-        .when().post("/")
-        .then().statusCode(404)
-            .body(containsString("StackSetNotFoundException"));
+            .header("Authorization", auth(ADMIN, "cloudformation")), "does-not-exist-" + setName);
 
         given()
             .contentType("application/x-www-form-urlencoded")
@@ -919,14 +908,11 @@ class CloudFormationStackSetsIntegrationTest {
             .body(containsString("<Code>ValidationError</Code>"))
             .body(containsString("<Message>Parameters: [Suffix] must have values</Message>"));
 
-        given()
+        assertNotFound(given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStackSet")
             .formParam("StackSetName", setName)
-            .header("Authorization", auth(ADMIN, "cloudformation"))
-        .when().post("/")
-        .then().statusCode(404)
-            .body(containsString("StackSetNotFoundException"));
+            .header("Authorization", auth(ADMIN, "cloudformation")), setName);
 
         given()
             .contentType("application/x-www-form-urlencoded")

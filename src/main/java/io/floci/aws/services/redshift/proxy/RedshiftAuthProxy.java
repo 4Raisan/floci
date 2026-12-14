@@ -11,6 +11,7 @@ import io.floci.aws.services.redshift.RedshiftCredentialBroker;
 import io.floci.aws.services.redshift.RedshiftDbIdentityProvisioner;
 import io.floci.aws.services.redshift.TempCredential;
 import io.floci.aws.services.redshift.spectrum.SpectrumInterceptor;
+import io.floci.aws.services.redshift.spectrum.SpectrumSession;
 import io.floci.aws.services.s3.S3Service;
 import org.jboss.logging.Logger;
 import org.postgresql.ds.PGSimpleDataSource;
@@ -26,6 +27,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 /**
  * TCP auth proxy for a single Redshift cluster's backing PostgreSQL container.
@@ -298,7 +300,8 @@ public class RedshiftAuthProxy {
             // token binding is needed.
             session = PostgresProtocolHandler.authenticate(
                             client, connector, masterUsername, masterPassword, dbName,
-                            false, sigV4, null, tlsCertificates, passwordValidator,
+                            false, sigV4, null, tlsCertificates,
+                            forLogin(passwordValidator, masterUsername, () -> login.dataApi),
                             handshakeTimeoutMillis, false, true, (user, database, params) -> {
                                 login.username = user;
                                 login.database = database;
@@ -386,6 +389,23 @@ public class RedshiftAuthProxy {
         return source.getConnection();
     }
 
+    /**
+     * The password check of one login. A Data API session logs in as its database role with the temporary
+     * password Floci set on the role, which the backend checks, so a broker credential live under the same name,
+     * which knows only its own password, does not refuse it. Only a login carrying the Data API's single-use
+     * token counts as one, and the master keeps its own check.
+     */
+    static PasswordValidator forLogin(PasswordValidator validator, String masterUsername, BooleanSupplier dataApi) {
+        return (user, password) -> {
+            PasswordValidator.AuthResult result = validator.validate(user, password);
+            if (result == PasswordValidator.AuthResult.REJECT && dataApi.getAsBoolean()
+                    && !user.equals(masterUsername)) {
+                return PasswordValidator.AuthResult.PASSTHROUGH;
+            }
+            return result;
+        };
+    }
+
     private static final class LoginAttempt {
         private String username;
         private String database;
@@ -398,9 +418,8 @@ public class RedshiftAuthProxy {
             return;
         }
         String remoteAddress = client.getInetAddress() == null ? null : client.getInetAddress().getHostAddress();
-        String clusterIdentifier = clusterKey.substring(clusterKey.indexOf(':') + 1);
-        auditLogPublisher.publishRegisteredConnection(clusterAccountId, clusterIdentifier, login.database, login.username,
-                event, remoteAddress, client.getPort());
+        auditLogPublisher.publishRegisteredConnection(clusterAccountId, SpectrumSession.clusterIdentifier(clusterKey),
+                login.database, login.username, event, remoteAddress, client.getPort());
     }
 
     private static void closeQuietly(Socket s) {

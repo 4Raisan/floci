@@ -1,6 +1,5 @@
 package io.floci.aws.services.elb;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
@@ -9,7 +8,6 @@ import io.floci.aws.core.common.CertificateReferenceResolver;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.dns.EmbeddedDnsServer;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.StorageBackedMap;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.acm.AcmCertificateReferenceProvider.CertificateReference;
 import io.floci.aws.services.acm.AcmService;
@@ -21,10 +19,12 @@ import io.floci.aws.services.elb.model.ClassicListener;
 import io.floci.aws.services.elb.model.ClassicLoadBalancer;
 import io.floci.aws.services.iam.IamService;
 import io.floci.aws.services.iam.ServerCertificateReferenceProvider;
+import io.floci.core.storage.StorageBackedMap;
 import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
 
 import java.security.SecureRandom;
 import java.time.Instant;
@@ -129,7 +129,7 @@ public class ElbClassicService implements ServerCertificateReferenceProvider {
 
     /**
      * Restarts health checking for the load balancers of every account restored from disk.
-     * Called from {@code EmulatorLifecycle} once the bean is constructed, because nothing
+     * Called from {@link ElbClassicStartupHook} once the bean is constructed, because nothing
      * reachable from {@link #initializeStorage()} may touch an injected collaborator.
      */
     public void restorePersistedRuntime() {
@@ -520,18 +520,42 @@ public class ElbClassicService implements ServerCertificateReferenceProvider {
 
     // ── Tags ──────────────────────────────────────────────────────────────────
 
-    public void addTags(String region, List<String> names, Map<String, String> tags) {
+    /**
+     * Gives each load balancer a new map holding its tags and {@code tags}. Tag calls run one at a time, so two of them
+     * never lose one's tags, and a lookup reads one whole set.
+     */
+    public synchronized void addTags(String region, List<String> names, Map<String, String> tags) {
         for (String name : names) {
-            requireLoadBalancer(region, name).getTags().putAll(tags);
+            ClassicLoadBalancer lb = requireLoadBalancer(region, name);
+            Map<String, String> merged = new LinkedHashMap<>(lb.getTags());
+            merged.putAll(tags);
+            lb.setTags(merged);
         }
         persist(region);
     }
 
-    public void removeTags(String region, List<String> names, Collection<String> tagKeys) {
+    /** Gives each load balancer a new map without {@code tagKeys}, one tag call at a time. */
+    public synchronized void removeTags(String region, List<String> names, Collection<String> tagKeys) {
         for (String name : names) {
-            requireLoadBalancer(region, name).getTags().keySet().removeAll(tagKeys);
+            ClassicLoadBalancer lb = requireLoadBalancer(region, name);
+            Map<String, String> remaining = new LinkedHashMap<>(lb.getTags());
+            remaining.keySet().removeAll(tagKeys);
+            lb.setTags(remaining);
         }
         persist(region);
+    }
+
+    /**
+     * The tags of the load balancer {@code name} in {@code account} and {@code region}, read in place, for IAM's
+     * lookup of stored tags; none when there is no such load balancer, or the one of that name records another
+     * account, which a service without storage keeps beside every account's in one map.
+     */
+    public Map<String, String> tagsInAccount(String account, String region, String name) {
+        Map<String, ClassicLoadBalancer> regionLbs = loadBalancerStore != null
+                ? AccountAwareStorageBackend.readInAccount(loadBalancerStore, account, region).orElse(Map.of())
+                : loadBalancers.getOrDefault(region, Map.of());
+        ClassicLoadBalancer lb = regionLbs.get(name);
+        return lb == null || lb.getAccountId() != null && !lb.getAccountId().equals(account) ? Map.of() : lb.getTags();
     }
 
     public Map<String, Map<String, String>> describeTags(String region, List<String> names) {

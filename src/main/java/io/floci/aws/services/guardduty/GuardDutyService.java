@@ -1,15 +1,13 @@
 package io.floci.aws.services.guardduty;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.AwsRegions;
 import io.floci.aws.core.common.Base64Url;
+import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.ServicePrincipals;
+import io.floci.aws.core.common.StoredResourceArns;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.InMemoryStorage;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.guardduty.model.AdminAccount;
 import io.floci.aws.services.guardduty.model.Detector;
@@ -21,9 +19,14 @@ import io.floci.aws.services.guardduty.model.OrganizationAdditionalConfiguration
 import io.floci.aws.services.guardduty.model.OrganizationConfiguration;
 import io.floci.aws.services.guardduty.model.OrganizationFeature;
 import io.floci.aws.services.guardduty.model.PublishingDestination;
+import io.floci.aws.services.iam.IamService;
 import io.floci.aws.services.iam.ServiceLinkedRoles;
+import io.floci.core.storage.InMemoryStorage;
+import io.floci.core.storage.StorageBackend;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -34,6 +37,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
@@ -48,7 +52,7 @@ import java.util.stream.Collectors;
  * account's credentials, while detector and member resources remain scoped to their owning account.
  */
 @ApplicationScoped
-public class GuardDutyService {
+public class GuardDutyService implements StoredResourceArns {
 
     /**
      * The Terraform AWS provider matches this exact message to translate a
@@ -82,6 +86,7 @@ public class GuardDutyService {
     private static final int PLAN_PAGE_SIZE = 100;
     private static final String PLAN_TOKEN_PREFIX = "guardduty:v1:plan:";
     private static final String PLAN_ARN_RESOURCE_PREFIX = "malware-protection-plan/";
+    private static final String DETECTOR_ARN_RESOURCE_PREFIX = "detector/";
     static final String PLAN_NOT_FOUND_MESSAGE =
             "The request is rejected because the input malwareProtectionPlanId is not owned by the current account.";
     private static final Set<String> ORG_AUTO_ENABLE_VALUES = Set.of("NEW", "NONE", "ALL");
@@ -100,9 +105,11 @@ public class GuardDutyService {
     private final StorageBackend<String, MemberAccount> memberStore;
     private final StorageBackend<String, MalwareProtectionPlan> malwareProtectionPlanStore;
     private final StorageBackend<String, PublishingDestination> destinationStore;
+    private final RegionResolver regionResolver;
+    private final IamService iamService;
 
     @Inject
-    public GuardDutyService(StorageFactory storageFactory) {
+    public GuardDutyService(StorageFactory storageFactory, RegionResolver regionResolver, IamService iamService) {
         this(storageFactory.create(
                         "guardduty",
                         "guardduty-detectors.json",
@@ -127,23 +134,17 @@ public class GuardDutyService {
                         "guardduty",
                         "guardduty-publishing-destinations.json",
                         new TypeReference<Map<String, PublishingDestination>>() {
-                        }));
+                        }),
+                regionResolver, iamService);
     }
 
     // Keeps the three-store arity existing fixtures construct this service with.
     GuardDutyService(
             StorageBackend<String, Detector> detectorStore,
             StorageBackend<String, AdminAccount> adminAccountStore,
-            StorageBackend<String, MemberAccount> memberStore) {
-        this(detectorStore, adminAccountStore, memberStore, new InMemoryStorage<>());
-    }
-
-    GuardDutyService(
-            StorageBackend<String, Detector> detectorStore,
-            StorageBackend<String, AdminAccount> adminAccountStore,
             StorageBackend<String, MemberAccount> memberStore,
-            StorageBackend<String, MalwareProtectionPlan> malwareProtectionPlanStore) {
-        this(detectorStore, adminAccountStore, memberStore, malwareProtectionPlanStore, new InMemoryStorage<>());
+            IamService iamService) {
+        this(detectorStore, adminAccountStore, memberStore, new InMemoryStorage<>(), iamService);
     }
 
     GuardDutyService(
@@ -151,7 +152,33 @@ public class GuardDutyService {
             StorageBackend<String, AdminAccount> adminAccountStore,
             StorageBackend<String, MemberAccount> memberStore,
             StorageBackend<String, MalwareProtectionPlan> malwareProtectionPlanStore,
-            StorageBackend<String, PublishingDestination> destinationStore) {
+            IamService iamService) {
+        this(detectorStore, adminAccountStore, memberStore, malwareProtectionPlanStore, new InMemoryStorage<>(),
+                iamService);
+    }
+
+    GuardDutyService(
+            StorageBackend<String, Detector> detectorStore,
+            StorageBackend<String, AdminAccount> adminAccountStore,
+            StorageBackend<String, MemberAccount> memberStore,
+            StorageBackend<String, MalwareProtectionPlan> malwareProtectionPlanStore,
+            StorageBackend<String, PublishingDestination> destinationStore,
+            IamService iamService) {
+        this(detectorStore, adminAccountStore, memberStore, malwareProtectionPlanStore, destinationStore,
+                new RegionResolver("us-east-1", "000000000000"), // partition-literal: test-shaped constructor default
+                iamService);
+    }
+
+    GuardDutyService(
+            StorageBackend<String, Detector> detectorStore,
+            StorageBackend<String, AdminAccount> adminAccountStore,
+            StorageBackend<String, MemberAccount> memberStore,
+            StorageBackend<String, MalwareProtectionPlan> malwareProtectionPlanStore,
+            StorageBackend<String, PublishingDestination> destinationStore,
+            RegionResolver regionResolver,
+            IamService iamService) {
+        this.regionResolver = regionResolver;
+        this.iamService = iamService;
         this.detectorStore = detectorStore;
         this.adminAccountStore = adminAccountStore;
         this.memberStore = memberStore;
@@ -169,6 +196,9 @@ public class GuardDutyService {
                 .anyMatch(detector -> accountId.equals(accountIdFromServiceRole(detector.getServiceRole())));
         if (detectorExists) {
             throw badRequest("The request is rejected because a detector already exists for the current account.");
+        }
+        if (enable) {
+            ensureServiceLinkedRole();
         }
 
         String now = isoTimestamp();
@@ -194,17 +224,34 @@ public class GuardDutyService {
         String key = storageKey(region, detectorId);
         Detector detector = detectorStore.get(key).orElseThrow(GuardDutyService::detectorNotFound);
 
-        if (request.has("enable")) {
-            detector.setStatus(requireBoolean(request, "enable") ? "ENABLED" : "DISABLED");
+        // The whole request is read, and the role made, before the detector changes: the store can
+        // hand back the object it holds, so a refusal after a change would keep the change.
+        String status = request.has("enable")
+                ? (requireBoolean(request, "enable") ? "ENABLED" : "DISABLED")
+                : detector.getStatus();
+        String frequency = readFindingPublishingFrequency(request, null);
+        List<DetectorFeature> features = readDetectorFeatures(request);
+        if ("ENABLED".equals(status)) {
+            ensureServiceLinkedRole();
         }
-        if (request.has("findingPublishingFrequency")) {
-            detector.setFindingPublishingFrequency(readFindingPublishingFrequency(request, null));
+        detector.setStatus(status);
+        if (frequency != null) {
+            detector.setFindingPublishingFrequency(frequency);
         }
-        if (request.has("features")) {
-            detector.setFeatures(mergeDetectorFeatures(detector.getFeatures(), readDetectorFeatures(request)));
+        if (features != null) {
+            detector.setFeatures(mergeDetectorFeatures(detector.getFeatures(), features));
         }
         detector.setUpdatedAt(isoTimestamp());
         detectorStore.put(key, detector);
+    }
+
+    /**
+     * The role "is automatically created when you enable GuardDuty for the first time or enable
+     * GuardDuty in a supported Region where you previously didn't have it enabled", so it comes with
+     * a detector that is enabled, on create or on update, and not with one created disabled.
+     */
+    private void ensureServiceLinkedRole() {
+        iamService.ensureServiceLinkedRole(ServicePrincipals.of("guardduty"), null, null);
     }
 
     public synchronized void deleteDetector(String region, String detectorId) {
@@ -442,10 +489,10 @@ public class GuardDutyService {
         if (value == null || value.isNull()) {
             return null;
         }
-        if (!value.isTextual()) {
+        if (!value.isString()) {
             throw badRequest(field + " must be a string.");
         }
-        return value.textValue();
+        return value.stringValue(null);
     }
 
     /** Matched verbatim by the Terraform AWS provider to detect a deleted publishing destination. */
@@ -657,11 +704,11 @@ public class GuardDutyService {
         }
         List<String> prefixes = new ArrayList<>(node.size());
         for (JsonNode item : node) {
-            if (!item.isTextual() || item.textValue().length() > MAX_PLAN_OBJECT_PREFIX_LENGTH) {
+            if (!item.isString() || item.stringValue(null).length() > MAX_PLAN_OBJECT_PREFIX_LENGTH) {
                 throw badRequest("objectPrefixes must contain strings of at most "
                         + MAX_PLAN_OBJECT_PREFIX_LENGTH + " characters.");
             }
-            prefixes.add(item.textValue());
+            prefixes.add(item.stringValue(null));
         }
         // An empty list means "the whole bucket", the same as none, so it is stored as none and a
         // plan created without prefixes and one updated to have none read back identically.
@@ -695,13 +742,13 @@ public class GuardDutyService {
             throw badRequest("tags must be an object with at most " + MAX_PLAN_TAGS + " entries.");
         }
         Map<String, String> tags = new LinkedHashMap<>();
-        tagsNode.fields().forEachRemaining(entry -> {
+        tagsNode.properties().iterator().forEachRemaining(entry -> {
             JsonNode valueNode = entry.getValue();
-            if (!valueNode.isTextual()) {
+            if (!valueNode.isString()) {
                 throw badRequest("tags contains a non-string value.");
             }
-            requireValidPlanTag(entry.getKey(), valueNode.textValue());
-            tags.put(entry.getKey(), valueNode.textValue());
+            requireValidPlanTag(entry.getKey(), valueNode.stringValue(null));
+            tags.put(entry.getKey(), valueNode.stringValue(null));
         });
         return tags;
     }
@@ -812,6 +859,63 @@ public class GuardDutyService {
         detectorStore.put(ref.key(), detector);
     }
 
+    @Override
+    public String namespace() {
+        return "guardduty";
+    }
+
+    /** A request names a detector or a plan by the id GuardDuty minted, which its ARN ends in: nothing to find. */
+    @Override
+    public Optional<String> find(String type, List<String> names, String region) {
+        return Optional.empty();
+    }
+
+    /**
+     * The tags of the detector or the Malware Protection plan whose ARN is {@code arn}, in the request's account, where
+     * the tag handlers read: an ARN of another account names none. Read in place under the Region the ARN names and the
+     * id, a record stored before storage was account-aware included. A plan is matched on the ARN it records; a
+     * detector, which records none, on the ARN its Region, the account of its service role and its id give. Tags are
+     * only ever replaced by a new, unmodifiable map under this service's lock, so the read is of one whole set.
+     */
+    @Override
+    public Map<String, String> storedTags(String arn) {
+        if (!AwsArnUtils.isArnFor(arn, "guardduty")) {
+            return Map.of();
+        }
+        AwsArnUtils.Arn parsed = AwsArnUtils.parse(arn);
+        String account = parsed.accountId();
+        if (parsed.region().isEmpty() || !isRequestAccount(account)) {
+            return Map.of();
+        }
+        String resource = parsed.resource();
+        Map<String, String> tags;
+        if (resource.startsWith(PLAN_ARN_RESOURCE_PREFIX)) {
+            tags = AccountAwareStorageBackend.readInAccount(malwareProtectionPlanStore, account,
+                            storageKey(parsed.region(), resource.substring(PLAN_ARN_RESOURCE_PREFIX.length())))
+                    .filter(plan -> arn.equals(plan.getArn()))
+                    .map(MalwareProtectionPlan::getTags)
+                    .orElse(Map.of());
+        } else if (resource.startsWith(DETECTOR_ARN_RESOURCE_PREFIX)) {
+            String detectorId = resource.substring(DETECTOR_ARN_RESOURCE_PREFIX.length());
+            tags = AccountAwareStorageBackend.readInAccount(detectorStore, account,
+                            storageKey(parsed.region(), detectorId))
+                    .filter(detector -> arn.equals(AwsArnUtils.Arn.of("guardduty", parsed.region(),
+                            accountIdFromServiceRole(detector.getServiceRole()),
+                            DETECTOR_ARN_RESOURCE_PREFIX + detectorId).toString()))
+                    .map(Detector::getTags)
+                    .orElse(Map.of());
+        } else {
+            return Map.of();
+        }
+        return new LinkedHashMap<>(tags);
+    }
+
+    /** Whether {@code account} is the request's, the one the stores answer for; a store not scoped by account, any. */
+    private boolean isRequestAccount(String account) {
+        return !(detectorStore instanceof AccountAwareStorageBackend<Detector> scoped)
+                || account.equals(scoped.accountId());
+    }
+
     private Detector detectorFromArn(String arn) {
         DetectorRef ref = parseDetectorArn(arn);
         return detectorStore.get(ref.key()).orElseThrow(GuardDutyService::detectorNotFound);
@@ -824,12 +928,12 @@ public class GuardDutyService {
         } catch (IllegalArgumentException e) {
             throw badRequest("The request is rejected because an invalid resource ARN is specified: " + arn);
         }
-        String prefix = "detector/";
         String resource = parsed.resource();
-        if (!resource.startsWith(prefix) || resource.length() == prefix.length()) {
+        if (!resource.startsWith(DETECTOR_ARN_RESOURCE_PREFIX)
+                || resource.length() == DETECTOR_ARN_RESOURCE_PREFIX.length()) {
             throw badRequest("The request is rejected because an invalid resource ARN is specified: " + arn);
         }
-        return new DetectorRef(parsed.region(), resource.substring(prefix.length()));
+        return new DetectorRef(parsed.region(), resource.substring(DETECTOR_ARN_RESOURCE_PREFIX.length()));
     }
 
     private static List<DetectorFeature> mergeDetectorFeatures(
@@ -991,24 +1095,19 @@ public class GuardDutyService {
             throw badRequest("tags must be an object with at most 50 entries.");
         }
         Map<String, String> tags = new LinkedHashMap<>();
-        tagsNode.fields().forEachRemaining(entry -> {
+        tagsNode.properties().iterator().forEachRemaining(entry -> {
             JsonNode valueNode = entry.getValue();
-            if (!valueNode.isTextual()) {
+            if (!valueNode.isString()) {
                 throw badRequest("tags contains a non-string value.");
             }
-            tags.put(entry.getKey(), valueNode.textValue());
+            tags.put(entry.getKey(), valueNode.stringValue(null));
         });
         return tags;
     }
 
     private List<AdminAccount> organizationAdminAccounts(String region) {
         String prefix = region + "::";
-        if (adminAccountStore instanceof AccountAwareStorageBackend<AdminAccount> accountAware) {
-            return accountAware.scanAllAccountEntries(key -> key.startsWith(prefix)).stream()
-                    .map(AccountAwareStorageBackend.AccountEntry::value)
-                    .toList();
-        }
-        return adminAccountStore.scan(key -> key.startsWith(prefix));
+        return AccountAwareStorageBackend.valuesInEveryAccount(adminAccountStore, key -> key.startsWith(prefix));
     }
 
     private static String readAdminAccountId(JsonNode request) {
@@ -1042,10 +1141,10 @@ public class GuardDutyService {
 
     private static String requireText(JsonNode parent, String field) {
         JsonNode value = parent.get(field);
-        if (value == null || !value.isTextual()) {
+        if (value == null || !value.isString()) {
             throw badRequest(field + " must be a string.");
         }
-        return value.textValue();
+        return value.stringValue(null);
     }
 
     private static boolean requireBoolean(JsonNode parent, String field) {
@@ -1053,7 +1152,7 @@ public class GuardDutyService {
         if (value == null || !value.isBoolean()) {
             throw badRequest(field + " must be a boolean.");
         }
-        return value.booleanValue();
+        return value.booleanValue(false);
     }
 
     private static int parseMaxResults(String value) {
@@ -1102,12 +1201,19 @@ public class GuardDutyService {
         return new AwsException("BadRequestException", message, 400);
     }
 
-    private static String accountIdFromServiceRole(String serviceRole) {
-        if (serviceRole == null) {
-            return "000000000000";
+    /**
+     * The account that owns a stored detector, which is the account of the service-linked role
+     * {@link #createDetector} minted for it; no request supplies the role. A record whose role is missing or
+     * is no ARN of an account was not written by this service, and is read as the deployment's default account's.
+     */
+    private String accountIdFromServiceRole(String serviceRole) {
+        if (AwsArnUtils.isArn(serviceRole)) {
+            String accountId = AwsArnUtils.parse(serviceRole).accountId();
+            if (ACCOUNT_ID_PATTERN.matcher(accountId).matches()) {
+                return accountId;
+            }
         }
-        String[] parts = serviceRole.split(":", 6);
-        return parts.length > 4 && ACCOUNT_ID_PATTERN.matcher(parts[4]).matches() ? parts[4] : "000000000000";
+        return regionResolver.getDefaultAccountId();
     }
 
 

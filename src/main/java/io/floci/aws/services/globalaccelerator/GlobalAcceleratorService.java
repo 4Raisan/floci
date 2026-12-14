@@ -1,12 +1,13 @@
 package io.floci.aws.services.globalaccelerator;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
+import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.RegionResolver;
-import io.floci.aws.core.storage.StorageBackend;
+import io.floci.aws.core.common.StoredResourceArns;
+import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.globalaccelerator.model.Accelerator;
 import io.floci.aws.services.globalaccelerator.model.AcceleratorAttributes;
@@ -16,9 +17,12 @@ import io.floci.aws.services.globalaccelerator.model.IpSet;
 import io.floci.aws.services.globalaccelerator.model.Listener;
 import io.floci.aws.services.globalaccelerator.model.PortOverride;
 import io.floci.aws.services.globalaccelerator.model.PortRange;
+import io.floci.core.storage.StorageBackend;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -26,6 +30,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
@@ -46,7 +51,7 @@ import java.util.regex.Pattern;
  * from the address ranges Global Accelerator advertises but route no traffic.
  */
 @ApplicationScoped
-public class GlobalAcceleratorService {
+public class GlobalAcceleratorService implements StoredResourceArns {
 
     private static final Logger LOG = Logger.getLogger(GlobalAcceleratorService.class);
     private static final String ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
@@ -191,16 +196,10 @@ public class GlobalAcceleratorService {
     }
 
     public PaginatedResult<Accelerator> listAccelerators(Integer maxResults, String nextToken) {
-        int limit = maxResults != null ? maxResults : 10;
-        if (limit < 1 || limit > 100) {
-            throw new AwsException("InvalidArgumentException", "MaxResults must be between 1 and 100", 400);
-        }
-        if (nextToken != null && nextToken.length() > 255) {
-            throw new AwsException("InvalidNextTokenException", "Invalid NextToken", 400);
-        }
+        checkPageRequest(maxResults, nextToken);
         String namespace = "ListAccelerators:" + regionResolver.getPartition() + ":" + regionResolver.getAccountId();
-        return Pagination.paginate(listAccelerators(), Accelerator::getAcceleratorArn, limit, nextToken, namespace,
-                token -> new AwsException("InvalidNextTokenException", "Invalid NextToken", 400));
+        return Pagination.paginate(listAccelerators(), Accelerator::getAcceleratorArn, pageSize(maxResults),
+                nextToken, namespace, GlobalAcceleratorService::invalidNextToken);
     }
 
     public AcceleratorAttributes describeAcceleratorAttributes(String acceleratorArn) {
@@ -288,6 +287,14 @@ public class GlobalAcceleratorService {
     public List<Listener> listListeners(String acceleratorArn) {
         describeAccelerator(acceleratorArn);
         return listenersOf(acceleratorArn);
+    }
+
+    public PaginatedResult<Listener> listListeners(String acceleratorArn, Integer maxResults, String nextToken) {
+        checkPageRequest(maxResults, nextToken);
+        describeAccelerator(acceleratorArn);
+        return Pagination.paginate(listenersOf(acceleratorArn), listener -> idOf(listener.getListenerArn()),
+                pageSize(maxResults), nextToken, "ListListeners:" + idOf(acceleratorArn),
+                GlobalAcceleratorService::invalidNextToken);
     }
 
     public EndpointGroup createEndpointGroup(String listenerArn, String endpointGroupRegion,
@@ -382,6 +389,15 @@ public class GlobalAcceleratorService {
         return endpointGroupsOf(listenerArn);
     }
 
+    public PaginatedResult<EndpointGroup> listEndpointGroups(String listenerArn, Integer maxResults,
+                                                             String nextToken) {
+        checkPageRequest(maxResults, nextToken);
+        describeListener(listenerArn);
+        return Pagination.paginate(endpointGroupsOf(listenerArn), group -> idOf(group.getEndpointGroupArn()),
+                pageSize(maxResults), nextToken, "ListEndpointGroups:" + idOf(listenerArn),
+                GlobalAcceleratorService::invalidNextToken);
+    }
+
     public EndpointGroup addEndpoints(String endpointGroupArn, JsonNode endpointConfigurations) {
         EndpointGroup group = describeEndpointGroup(endpointGroupArn);
         if (endpointConfigurations == null || !endpointConfigurations.isArray()) {
@@ -414,7 +430,11 @@ public class GlobalAcceleratorService {
         return tags.get(resourceArn).orElseGet(LinkedHashMap::new);
     }
 
-    public void tagResource(String resourceArn, Map<String, String> newTags) {
+    /**
+     * Stores a new map holding the resource's tags and {@code newTags}. Tag calls run one at a time, so two of them
+     * never lose one's tags.
+     */
+    public synchronized void tagResource(String resourceArn, Map<String, String> newTags) {
         requireResourceExists(resourceArn);
         if (newTags == null || newTags.isEmpty()) {
             throw new AwsException("InvalidArgumentException", "Tags is required.", 400);
@@ -424,7 +444,8 @@ public class GlobalAcceleratorService {
         tags.put(resourceArn, existing);
     }
 
-    public void untagResource(String resourceArn, List<String> tagKeys) {
+    /** Stores a new map without {@code tagKeys}, one tag call at a time, as {@link #tagResource}. */
+    public synchronized void untagResource(String resourceArn, List<String> tagKeys) {
         requireResourceExists(resourceArn);
         if (tagKeys == null || tagKeys.isEmpty()) {
             throw new AwsException("InvalidArgumentException", "TagKeys is required.", 400);
@@ -434,12 +455,79 @@ public class GlobalAcceleratorService {
         tags.put(resourceArn, existing);
     }
 
+    @Override
+    public String namespace() {
+        return "globalaccelerator";
+    }
+
+    /** A request names an accelerator, a listener or an endpoint group by its ARN: nothing to find. */
+    @Override
+    public Optional<String> find(String type, List<String> names, String region) {
+        return Optional.empty();
+    }
+
+    /**
+     * The tags of the accelerator, the listener or the endpoint group whose ARN is {@code arn}, in the request's
+     * account, where the tag handlers read: an ARN of another account names none. The resource is found in place under
+     * the ARN itself, which it and its tags are stored under, as the tag handlers find it, a resource stored before
+     * storage was account-aware included, so tags left for a resource since deleted read nothing. A cross-account
+     * attachment's ARN reads nothing, Floci holding none. Tag calls store a new map, so the read is of one whole set.
+     */
+    @Override
+    public Map<String, String> storedTags(String arn) {
+        if (!AwsArnUtils.isArnFor(arn, "globalaccelerator")) {
+            return Map.of();
+        }
+        String account = regionResolver.getAccountId();
+        if (!AwsArnUtils.parse(arn).accountId().equals(account)) {
+            return Map.of();
+        }
+        StorageBackend<String, ?> resources = arn.contains(ENDPOINT_GROUP_SEGMENT) ? endpointGroups
+                : arn.contains(LISTENER_SEGMENT) ? listeners : accelerators;
+        if (AccountAwareStorageBackend.readInAccount(resources, account, arn).isEmpty()) {
+            return Map.of();
+        }
+        return new LinkedHashMap<>(AccountAwareStorageBackend.readInAccount(tags, account, arn).orElse(Map.of()));
+    }
+
     private List<Listener> listenersOf(String acceleratorArn) {
         return listeners.scan(key -> key.startsWith(acceleratorArn + LISTENER_SEGMENT));
     }
 
     private List<EndpointGroup> endpointGroupsOf(String listenerArn) {
         return endpointGroups.scan(key -> key.startsWith(listenerArn + ENDPOINT_GROUP_SEGMENT));
+    }
+
+    /**
+     * A listing cursor carries ids, not ARNs. Two full ARNs inside one token run past the 255 characters
+     * the API allows for {@code NextToken}, so the longest listing would refuse the token it just issued.
+     * Every ARN of one parent shares that parent's prefix, so ordering the children by their own id orders
+     * them the same way their ARNs would.
+     */
+    private static String idOf(String arn) {
+        return arn.substring(arn.lastIndexOf('/') + 1);
+    }
+
+    /**
+     * Bounds the three list operations share: the API model declares {@code MaxResults} from 1 to 100
+     * and an opaque {@code NextToken} of at most 255 characters, and both violations surface as the
+     * operation's own exception rather than a generic malformed-request error.
+     */
+    private static void checkPageRequest(Integer maxResults, String nextToken) {
+        if (maxResults != null && (maxResults < 1 || maxResults > 100)) {
+            throw new AwsException("InvalidArgumentException", "MaxResults must be between 1 and 100", 400);
+        }
+        if (nextToken != null && nextToken.length() > 255) {
+            throw new AwsException("InvalidNextTokenException", "Invalid NextToken", 400);
+        }
+    }
+
+    private static int pageSize(Integer maxResults) {
+        return maxResults != null ? maxResults : 10;
+    }
+
+    private static AwsException invalidNextToken(String token) {
+        return new AwsException("InvalidNextTokenException", "Invalid NextToken", 400);
     }
 
     private void requireResourceExists(String resourceArn) {
@@ -470,17 +558,17 @@ public class GlobalAcceleratorService {
         requireAtMost(endpointConfigurations.size(), MAX_ENDPOINT_CONFIGURATIONS, "EndpointConfigurations");
         for (JsonNode configuration : endpointConfigurations) {
             EndpointDescription description = new EndpointDescription();
-            String endpointId = configuration.path("EndpointId").asText(null);
+            String endpointId = JsonNodes.asText(configuration.path("EndpointId"), null);
             if (endpointId == null || endpointId.isBlank()) {
                 throw new AwsException("InvalidArgumentException",
                         "EndpointId is required on every endpoint configuration.", 400);
             }
             description.setEndpointId(endpointId);
             description.setWeight(configuration.has("Weight")
-                    ? requireWeight(configuration.get("Weight").asInt())
+                    ? requireWeight(JsonNodes.asInt(configuration.get("Weight"), 0))
                     : 128);
             description.setClientIpPreservationEnabled(configuration.has("ClientIPPreservationEnabled")
-                    ? configuration.get("ClientIPPreservationEnabled").asBoolean()
+                    ? JsonNodes.asBoolean(configuration.get("ClientIPPreservationEnabled"), false)
                     : endpointId.contains(":loadbalancer/app/"));
             description.setHealthState(HEALTH_STATE_HEALTHY);
             descriptions.add(description);

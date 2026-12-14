@@ -12,7 +12,7 @@
 | `DeleteEventBus` | Delete an event bus |
 | `DescribeEventBus` | Get event bus details |
 | `UpdateEventBus` | Update event bus description, KMS key, dead-letter config, or log config |
-| `ListEventBuses` | List all event buses |
+| `ListEventBuses` | List event buses in name order, paged by `Limit` (1 to 100, default 100) and `NextToken` |
 | `PutRule` | Create or update a rule with a schedule or event pattern |
 | `DeleteRule` | Delete a rule |
 | `DescribeRule` | Get rule details |
@@ -21,7 +21,8 @@
 | `DisableRule` | Disable a rule |
 | `PutTargets` | Add targets to a rule |
 | `RemoveTargets` | Remove targets from a rule |
-| `ListTargetsByRule` | List targets for a rule |
+| `ListTargetsByRule` | List a rule's targets in `Id` order, paged by `Limit` (1 to 100, default 100) and `NextToken` |
+| `ListRuleNamesByTarget` | Find rule names whose targets contain an exact ARN, with bus selection and pagination |
 | `PutEvents` | Publish custom events to an event bus |
 | `TestEventPattern` | Test whether a sample event matches a given pattern (no targets fired) |
 | `ListTagsForResource` | - |
@@ -53,6 +54,42 @@
 `ListRules` and `ListConnections` accept `NextToken` values of 1 to 2048
 characters. Empty or overlong tokens return `ValidationException`; unrecognized
 cursors within those bounds return `InvalidToken`.
+
+## Find rules by target
+
+`ListRuleNamesByTarget` returns each matching rule name once when a target has the
+exact supplied `TargetArn`. Select an event bus by name or ARN; omitting
+`EventBusName` selects the default bus. The bus and rules belong to the caller's
+account, Region and partition. As with `ListRules`, Floci resolves a supplied bus
+ARN to its name in the caller's account and Region. A target ARN is a filter and can name a resource
+in another account or Region.
+
+`Limit` accepts 1 to 100 names and defaults to 100. Keep every other request
+argument unchanged when sending a returned `NextToken`. Floci sorts matching
+names lexically before pagination and binds its cursor to the caller scope and
+request arguments; AWS does not specify that ordering. Tokens have no timed
+expiry in Floci. Empty or overlong tokens fail validation, and invalid cursors
+return `InvalidToken`. An empty or final page has no `NextToken`.
+
+With IAM enforcement enabled, grant `events:ListRuleNamesByTarget` on `*`.
+This action has no resource type or resource-tag condition entitlement; a grant
+on an event bus ARN alone does not allow it. Existing global IAM conditions,
+permission boundaries and explicit denies still apply.
+
+The lookup reads existing bus, rule and target stores without writing rows or
+creating the logical default bus. Unprefixed legacy records are read in place
+only for the configured default account. Rules are checked against their stored
+key, bus, account and ARN. Explicit account records take precedence. Persisted legacy rule names
+remain discoverable even if they no longer pass creation-time validation. The lookup does not provide
+an atomic snapshot across concurrent rule and target updates.
+
+## Managed rules
+
+A rule that another service manages, such as the rule of an EventBridge V2 AWS service event source, answers
+`ManagedBy` in `DescribeRule` and `ListRules`.
+`PutRule`, `PutTargets`, `EnableRule` and `DisableRule` on it fail with `ManagedRuleException`.
+So do `TagResource` and `UntagResource`. `DeleteRule` and `RemoveTargets` fail with it unless the request sets
+`Force` to `true`. A rule with targets still cannot be deleted. `ListTagsForResource` answers no tags.
 
 ## Numeric event patterns
 
@@ -298,7 +335,15 @@ aws events put-targets \
 `Sqls` selects `BatchExecuteStatement`; otherwise the target submits `Sql` with
 `ExecuteStatement`. `SecretManagerArn` maps to the Data API's `SecretArn`. The target's ARN provides
 the region used for execution; statements run in the rule's account. The stored `RoleArn` is passed
-as the Data API principal.
+as the Data API principal, and the statement runs as that role: on a Serverless workgroup without
+`SecretManagerArn`, or a cluster with neither `DbUser` nor `SecretManagerArn`, the database user is
+`IAMR:<role name>`, whoever put the event. With `DbUser` or `SecretManagerArn` it is that user. A
+target with no role, which runs only with IAM enforcement off, gets `IAMR:floci` there instead.
+
+Delivery succeeds once the Data API accepts the statement. A request it refuses fails the delivery,
+which the dispatcher retries or dead-letters by its error (`ActiveStatementsExceededException` is
+retried as throttling), while a SQL error afterwards is recorded on the statement and is neither
+retried nor dead-lettered.
 
 With IAM enforcement on (`FLOCI_SERVICES_IAM_ENFORCEMENT_ENABLED`), a delivery runs only when the role
 of the target can do what EventBridge does with it:
@@ -318,8 +363,8 @@ checked before a bad JSONPath in `Sql`, `Sqls` or `StatementName` is reported, b
 `Database`, `DbUser` and `SecretManagerArn` are resolved, since the permissions depend on them. A
 `SecretManagerArn` that is not an ARN adds no permission to check: the Data API rejects it as an invalid
 `SecretArn`. The check
-does not cover `redshift:GetClusterCredentialsWithIAM`, and it does not assume the role: the statement
-runs as the stored `RoleArn`. With enforcement off the role is not checked.
+does not cover `redshift:GetClusterCredentialsWithIAM`, which AWS also requires of a cluster target with
+neither `DbUser` nor `SecretManagerArn`. With enforcement off the role is not checked.
 
 String parameters, including entries in `Sqls`, can be complete JSONPath references such as
 `$.detail.database`, `$.detail.query` or `$.detail.queries[0]`. Paths resolve against the original event, before
@@ -434,9 +479,18 @@ refuses it. Across accounts the bus policy and the caller's identity policies bo
 ## Current Behavior
 
 - `PutRule` validates schedule expressions before creating or updating a rule, including disabled rules and rules with an event pattern. Rate values must be positive integers, with singular `minute`, `hour` or `day` for 1 and plural units for larger values. Invalid expressions return `ValidationException` without changing an existing rule or its timer.
+- An event pattern's `wildcard` filter matches a string value, each `*` covering any run of characters, an empty one included, with `\*` and `\\` standing for a literal `*` and `\`, as EventBridge's comparison operators page describes it. Inside `anything-but`, `prefix`, `suffix`, `equals-ignore-case` and `wildcard` each take one string or a list of strings, and exclude a value that any of them matches. A field that is absent or not a string never matches an `anything-but` object. A `prefix` or `suffix` given as `{"equals-ignore-case": "..."}` matches its string in any case; any other object there matches nothing.
 - `PutEvents` reports success once the source bus accepts an event. Target delivery failures are retried and dead-lettered as described above, and otherwise surface only as a `WARN` in the Floci logs.
 - A `PutEvents` entry for an event bus that does not exist is answered as AWS answers it: with an event id, not counted in `FailedEntryCount`, and dropped, as no rule matches it. Floci logs the drop at `INFO`. Floci's own deliveries to a bus, for a rule, a pipe or a schedule, are unchanged: an entry for a bus that does not exist fails there.
 - A `Detail` forwarded to an event bus must be a JSON object, as in AWS; anything else is dropped, including an `InputPath` selecting a scalar such as `$.detail.orderId` or an envelope carrying `"detail": null`.
 - A bus ARN naming another account is forwarded under that account, so the target bus and its rules resolve there.
 - Onward delivery from that bus follows each target type: SQS and Step Functions resolve cross-account, while Lambda, SNS, Batch and Firehose resolve in the caller's account.
 - An event is forwarded between buses only once, matching AWS: a bus that received an event from another bus does not forward it on to a third. The second hop is dropped with only a `WARN` rather than reported to the caller.
+
+### IAM resource tags
+
+With IAM enforcement enabled, event bus and rule operations that support
+`aws:ResourceTag` conditions read the exact target's stored tags. Tag changes take
+immediate effect. Request tags and another bus or rule's tags do not satisfy an
+existing-resource tag condition. The lookup validates the ARN's account, Region
+and partition before reading tags.

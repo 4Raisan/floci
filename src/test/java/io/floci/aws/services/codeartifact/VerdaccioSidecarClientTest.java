@@ -1,15 +1,18 @@
 package io.floci.aws.services.codeartifact;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.docker.ContainerBuilder;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager;
 import io.floci.aws.core.common.docker.PerKeyContainerPool;
+import io.floci.aws.testing.ParallelLocks;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import tools.jackson.databind.JsonNode;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -36,6 +39,7 @@ import static org.mockito.Mockito.mock;
  * for a running Verdaccio container. The container is registered in the manager's pool directly, so
  * readiness resolves to the fake server without any Docker daemon.
  */
+@ResourceLock(value = ParallelLocks.PORTS, mode = ResourceAccessMode.READ)
 class VerdaccioSidecarClientTest {
 
     private final ContainerBuilder containerBuilder = mock(ContainerBuilder.class);
@@ -256,7 +260,7 @@ class VerdaccioSidecarClientTest {
         client(manager).storePackageVersionAsset("npm-repo-1", "dom", "repo", null, "demo-pkg", "1.0.0",
                 "demo-pkg-1.0.0.tgz", "tarball bytes".getBytes(StandardCharsets.UTF_8));
 
-        JsonNode sentBody = new ObjectMapper().readTree(observedBody.get());
+        JsonNode sentBody = JacksonConfig.jsonMapper().readTree(observedBody.get());
         assertTrue(sentBody.path("dist-tags").isMissingNode(), "must not send its own dist-tags: " + observedBody.get());
     }
 
@@ -295,13 +299,13 @@ class VerdaccioSidecarClientTest {
 
         assertEquals(2, observedBodies.size());
         assertEquals(observedBodies.get(0), observedBodies.get(1));
-        JsonNode sentBody = new ObjectMapper().readTree(observedBodies.get(1));
+        JsonNode sentBody = JacksonConfig.jsonMapper().readTree(observedBodies.get(1));
         assertEquals("application/octet-stream", sentBody.path("_attachments")
-                .path("demo-pkg-1.0.0.tgz").path("content_type").asText());
+                .path("demo-pkg-1.0.0.tgz").path("content_type").asString());
         assertEquals(content.length, sentBody.path("_attachments").path("demo-pkg-1.0.0.tgz")
                 .path("length").asLong());
         assertEquals(Base64.getEncoder().encodeToString(content), sentBody.path("_attachments")
-                .path("demo-pkg-1.0.0.tgz").path("data").asText());
+                .path("demo-pkg-1.0.0.tgz").path("data").asString());
     }
 
     /**
@@ -374,6 +378,51 @@ class VerdaccioSidecarClientTest {
                 null, "demo-pkg"));
     }
 
+    @Test
+    void listPackageVersionDependenciesReadsAllFourDependencyMapsFromTheStoredVersionDoc() throws Exception {
+        VerdaccioSidecarManager manager = manager();
+        seedPooledContainer(manager, "npm-repo-1", "tracked-verdaccio-1", backendUrl);
+        String body = "{\"versions\":{\"1.0.0\":{"
+                + "\"dependencies\":{\"@types/node\":\"^18.0.0\"},"
+                + "\"devDependencies\":{\"jest\":\"^29.0.0\"},"
+                + "\"peerDependencies\":{\"react\":\">=16\"},"
+                + "\"optionalDependencies\":{\"fsevents\":\"^2.0.0\"}"
+                + "}}}";
+        backend.createContext("/demo-pkg", exchange -> {
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, bytes.length);
+            exchange.getResponseBody().write(bytes);
+            exchange.close();
+        });
+
+        List<CodeArtifactService.PackageDependency> dependencies = client(manager).listPackageVersionDependencies(
+                "npm-repo-1", "dom", "repo", null, "demo-pkg", "1.0.0");
+
+        assertEquals(4, dependencies.size());
+        assertTrue(dependencies.contains(
+                new CodeArtifactService.PackageDependency("types", "node", "regular", "^18.0.0")));
+        assertTrue(dependencies.contains(new CodeArtifactService.PackageDependency(null, "jest", "dev", "^29.0.0")));
+        assertTrue(dependencies.contains(new CodeArtifactService.PackageDependency(null, "react", "peer", ">=16")));
+        assertTrue(dependencies.contains(
+                new CodeArtifactService.PackageDependency(null, "fsevents", "optional", "^2.0.0")));
+    }
+
+    @Test
+    void listPackageVersionDependenciesIsEmptyWhenThePackageDoesNotExist() throws Exception {
+        VerdaccioSidecarManager manager = manager();
+        seedPooledContainer(manager, "npm-repo-1", "tracked-verdaccio-1", backendUrl);
+        backend.createContext("/demo-pkg", exchange -> {
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+
+        List<CodeArtifactService.PackageDependency> dependencies = client(manager).listPackageVersionDependencies(
+                "npm-repo-1", "dom", "repo", null, "demo-pkg", "1.0.0");
+
+        assertTrue(dependencies.isEmpty());
+    }
+
     private void respondWithMetadata(String packagePath, String version, String tarballPath) {
         String body = "{\"versions\":{\"" + version + "\":{\"dist\":{\"tarball\":\"http://ignored" + tarballPath
                 + "\"}}}}";
@@ -423,6 +472,22 @@ class VerdaccioSidecarClientTest {
         assertEquals(Optional.of("1.0.0"), version);
     }
 
+    /**
+     * The download route's filename arrives decoded, and a client requests a version's {@code dist.tarball} as
+     * written, so an escaped basename is decoded before the two are compared.
+     */
+    @Test
+    void versionForTarballFilenameDecodesTheBasenameItComparesAgainst() throws Exception {
+        VerdaccioSidecarManager manager = manager();
+        seedPooledContainer(manager, "npm-repo-1", "tracked-verdaccio-1", backendUrl);
+        respondWithMetadata("/demo-pkg", "1.0.0+build.1", "/demo-pkg/-/demo-pkg-1.0.0%2Bbuild.1.tgz");
+
+        Optional<String> version = client(manager).versionForTarballFilename("npm-repo-1", "dom", "repo", null,
+                "demo-pkg", "demo-pkg-1.0.0+build.1.tgz");
+
+        assertEquals(Optional.of("1.0.0+build.1"), version);
+    }
+
     @Test
     void versionForTarballFilenameIsEmptyWhenNoVersionsTarballMatches() throws Exception {
         VerdaccioSidecarManager manager = manager();
@@ -436,11 +501,12 @@ class VerdaccioSidecarClientTest {
     }
 
     private VerdaccioSidecarManager manager() {
-        return new VerdaccioSidecarManager(containerBuilder, lifecycleManager, config);
+        return new VerdaccioSidecarManager(containerBuilder, lifecycleManager, config,
+                new CodeArtifactContainerRuns(lifecycleManager, config).containers());
     }
 
     private VerdaccioSidecarClient client(VerdaccioSidecarManager manager) {
-        return new VerdaccioSidecarClient(manager, config, new ObjectMapper(), HttpClient.newHttpClient());
+        return new VerdaccioSidecarClient(manager, config, JacksonConfig.jsonMapper(), HttpClient.newHttpClient());
     }
 
     @SuppressWarnings("unchecked")

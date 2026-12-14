@@ -1,17 +1,13 @@
 package io.floci.aws.services.lambda;
-
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.testing.LambdaCodeFixtures;
 import io.quarkus.test.junit.QuarkusTest;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
-
-import java.io.ByteArrayOutputStream;
-import java.util.Base64;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipOutputStream;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.*;
@@ -31,21 +27,10 @@ class LambdaPermissionTagLayerIntegrationTest {
 
     // ── setup ─────────────────────────────────────────────────────────────────
 
-    private static byte[] minimalZip() throws Exception {
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        try (ZipOutputStream zos = new ZipOutputStream(baos)) {
-            zos.putNextEntry(new ZipEntry("index.js"));
-            zos.write("exports.handler = async () => ({});".getBytes());
-            zos.closeEntry();
-        }
-        return baos.toByteArray();
-    }
-
     @Test
     @Order(1)
     void createFunction() throws Exception {
-        byte[] zip = minimalZip();
-        String zipBase64 = Base64.getEncoder().encodeToString(zip);
+        String zipBase64 = LambdaCodeFixtures.nodeJsZipBase64("exports.handler = async () => ({});");
 
         given()
             .contentType("application/json")
@@ -139,8 +124,8 @@ class LambdaPermissionTagLayerIntegrationTest {
             .extract().body().asString();
 
         // Policy is a JSON string — parse it and verify statements
-        ObjectMapper om = new ObjectMapper();
-        String policyJson = om.readTree(response).get("Policy").asText();
+        ObjectMapper om = JacksonConfig.jsonMapper();
+        String policyJson = om.readTree(response).get("Policy").asString();
         JsonNode policy = om.readTree(policyJson);
         assert policy.get("Statement").size() == 2;
     }
@@ -177,8 +162,8 @@ class LambdaPermissionTagLayerIntegrationTest {
             .statusCode(200)
             .extract().body().asString();
 
-        ObjectMapper om = new ObjectMapper();
-        String policyJson = om.readTree(response).get("Policy").asText();
+        ObjectMapper om = JacksonConfig.jsonMapper();
+        String policyJson = om.readTree(response).get("Policy").asString();
         JsonNode policy = om.readTree(policyJson);
         assert policy.get("Statement").size() == 1;
     }

@@ -1,19 +1,29 @@
 {
   "_source": {
     "generator": "tools/aws/regen_account_shapes.py",
-    "botocore": "botocore 1.43.118 (installed package)"
+    "botocore": "botocore 1.44.22 (local/aws/botocore)"
   },
   "operations": {
     "DeleteAlternateContact": "DeleteAlternateContactRequest",
+    "GetAccountInformation": "GetAccountInformationRequest",
     "GetAlternateContact": "GetAlternateContactRequest",
     "GetContactInformation": "GetContactInformationRequest",
+    "PutAccountName": "PutAccountNameRequest",
     "PutAlternateContact": "PutAlternateContactRequest",
-    "PutContactInformation": "PutContactInformationRequest"
+    "PutContactInformation": "PutContactInformationRequest",
+    "SendPhoneNumberVerification": "SendPhoneNumberVerificationRequest",
+    "VerifyPhoneNumber": "VerifyPhoneNumberRequest"
   },
   "shapes": {
     "AccountId": {
       "type": "string",
       "pattern": "\\d{12}"
+    },
+    "AccountName": {
+      "type": "string",
+      "min": 1,
+      "max": 50,
+      "pattern": "[ -;=?-~]+"
     },
     "AddressLine": {
       "type": "string",
@@ -100,6 +110,12 @@
       "min": 1,
       "max": 50
     },
+    "GetAccountInformationRequest": {
+      "type": "structure",
+      "members": {
+        "AccountId": "AccountId"
+      }
+    },
     "GetAlternateContactRequest": {
       "type": "structure",
       "required": [
@@ -121,6 +137,10 @@
       "min": 1,
       "max": 64
     },
+    "Otp": {
+      "type": "string",
+      "pattern": "[a-zA-Z0-9]{6}"
+    },
     "PhoneNumber": {
       "type": "string",
       "min": 1,
@@ -131,6 +151,16 @@
       "type": "string",
       "min": 1,
       "max": 20
+    },
+    "PutAccountNameRequest": {
+      "type": "structure",
+      "required": [
+        "AccountName"
+      ],
+      "members": {
+        "AccountName": "AccountName",
+        "AccountId": "AccountId"
+      }
     },
     "PutAlternateContactRequest": {
       "type": "structure",
@@ -160,6 +190,12 @@
         "AccountId": "AccountId"
       }
     },
+    "SendPhoneNumberVerificationRequest": {
+      "type": "structure",
+      "members": {
+        "AccountId": "AccountId"
+      }
+    },
     "StateOrRegion": {
       "type": "string",
       "min": 1,
@@ -169,6 +205,16 @@
       "type": "string",
       "min": 1,
       "max": 50
+    },
+    "VerifyPhoneNumberRequest": {
+      "type": "structure",
+      "required": [
+        "Otp"
+      ],
+      "members": {
+        "AccountId": "AccountId",
+        "Otp": "Otp"
+      }
     },
     "WebsiteUrl": {
       "type": "string",

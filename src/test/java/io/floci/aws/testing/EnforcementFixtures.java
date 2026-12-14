@@ -1,9 +1,11 @@
 package io.floci.aws.testing;
 
+import io.floci.aws.core.common.Totp;
 import io.restassured.filter.Filter;
 import io.restassured.path.xml.XmlPath;
 import io.restassured.response.ValidatableResponse;
 import io.restassured.specification.RequestSpecification;
+import tools.jackson.databind.node.JsonNodeFactory;
 
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -11,7 +13,9 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
+import java.util.UUID;
 import java.util.function.Supplier;
 
 import static io.restassured.RestAssured.given;
@@ -52,8 +56,9 @@ public final class EnforcementFixtures {
 
     /**
      * Deletes an IAM user, and first everything IAM wants gone before it will: inline policies,
-     * access keys, group memberships and attached managed policies. The IAM API reference lists
-     * all four among the items to remove "before attempting to delete a user", and Floci answers
+     * access keys, group memberships, attached managed policies and any MFA device, which is
+     * deactivated and then deleted as the virtual device it is. The IAM API reference lists all
+     * five among the items to remove "before attempting to delete a user", and Floci answers
      * {@code DeleteConflict} for each of them.
      *
      * @param authorization an IAM-scoped header. Signing with an account id reaches that
@@ -92,7 +97,52 @@ public final class EnforcementFixtures {
             iam(port, authorization, "DetachUserPolicy", "UserName", userName,
                     "PolicyArn", policyArn).statusCode(200);
         }
+        for (String serialNumber : iam(port, authorization, "ListMFADevices", "UserName", userName)
+                .statusCode(200).extract().xmlPath()
+                .getList("ListMFADevicesResponse.ListMFADevicesResult.MFADevices.member.SerialNumber",
+                        String.class)) {
+            iam(port, authorization, "DeactivateMFADevice", "UserName", userName,
+                    "SerialNumber", serialNumber).statusCode(200);
+            iam(port, authorization, "DeleteVirtualMFADevice", "SerialNumber", serialNumber).statusCode(200);
+        }
         iam(port, authorization, "DeleteUser", "UserName", userName).statusCode(200);
+    }
+
+    /**
+     * A virtual MFA device enabled for a user, holding the seed its codes come from so a caller
+     * can present one.
+     */
+    public record MfaDevice(String serialNumber, String seed) {
+
+        /** A code for the current time step, which authenticates once and is then spent. */
+        public String codeNow() {
+            return Totp.codeAt(seed, Totp.stepAt(Instant.now()));
+        }
+    }
+
+    /**
+     * Creates a virtual MFA device for {@code userName} and enables it with the two consecutive
+     * codes {@code EnableMFADevice} requires, which is how a client sets one up, and returns it
+     * with the seed to produce further codes from. {@link #removeUser} deactivates and deletes it
+     * with the user.
+     *
+     * <p>The seed arrives base64-encoded, as AWS returns {@code Base32StringSeed}, and the codes
+     * are computed over the base32 text inside it.
+     *
+     * @param authorization an IAM-scoped header for the account the user belongs to
+     */
+    public static MfaDevice enableMfaDevice(int port, String authorization, String userName) {
+        String member = "CreateVirtualMFADeviceResponse.CreateVirtualMFADeviceResult.VirtualMFADevice.";
+        XmlPath created = iam(port, authorization, "CreateVirtualMFADevice",
+                "VirtualMFADeviceName", userName + "-device").statusCode(200).extract().xmlPath();
+        String seed = new String(Base64.getDecoder().decode(
+                created.getString(member + "Base32StringSeed").trim()), StandardCharsets.UTF_8);
+        String serialNumber = created.getString(member + "SerialNumber");
+        long step = Totp.stepAt(Instant.now());
+        iam(port, authorization, "EnableMFADevice", "UserName", userName, "SerialNumber", serialNumber,
+                "AuthenticationCode1", Totp.codeAt(seed, step - 1),
+                "AuthenticationCode2", Totp.codeAt(seed, step)).statusCode(200);
+        return new MfaDevice(serialNumber, seed);
     }
 
     /** The access key {@link #createUser} issued, with the secret a request signer needs. */
@@ -168,12 +218,26 @@ public final class EnforcementFixtures {
      * admit the caller.
      */
     public static Session assumeRole(int port, String callerAccessKeyId, String roleArn) {
+        SignedSession session = assumeRoleForSigning(port, callerAccessKeyId, roleArn, SESSION_NAME);
+        return new Session(session.accessKeyId(), session.sessionToken());
+    }
+
+    /** A role session's credentials with their secret, for a request that has to carry a real signature. */
+    public record SignedSession(String accessKeyId, String secretAccessKey, String sessionToken) {
+    }
+
+    /**
+     * Assumes {@code roleArn} as {@link #assumeRole} does, in a session named {@code sessionName}, keeping the secret
+     * the session signs with.
+     */
+    public static SignedSession assumeRoleForSigning(int port, String callerAccessKeyId, String roleArn,
+                                                     String sessionName) {
         XmlPath credentials = query(port, auth(callerAccessKeyId, "sts"), "AssumeRole",
-                "RoleArn", roleArn, "RoleSessionName", SESSION_NAME)
+                "RoleArn", roleArn, "RoleSessionName", sessionName)
                 .statusCode(200).extract().xmlPath();
-        return new Session(
-                credentials.getString("AssumeRoleResponse.AssumeRoleResult.Credentials.AccessKeyId"),
-                credentials.getString("AssumeRoleResponse.AssumeRoleResult.Credentials.SessionToken"));
+        String prefix = "AssumeRoleResponse.AssumeRoleResult.Credentials.";
+        return new SignedSession(credentials.getString(prefix + "AccessKeyId"),
+                credentials.getString(prefix + "SecretAccessKey"), credentials.getString(prefix + "SessionToken"));
     }
 
     /**
@@ -203,9 +267,14 @@ public final class EnforcementFixtures {
      * as {@link #auth}'s is.
      */
     public static String presignedQuery(String accessKeyId, String service) {
+        return presignedQuery(accessKeyId, service, "us-east-1");
+    }
+
+    /** A presigned query scoped to the named Region, for a request signed for a regional endpoint. */
+    public static String presignedQuery(String accessKeyId, String service, String region) {
         String amzDate = AMZ_DATE.format(Instant.now());
         String credential = URLEncoder.encode(
-                accessKeyId + "/" + amzDate.substring(0, 8) + "/us-east-1/" + service + "/aws4_request",
+                accessKeyId + "/" + amzDate.substring(0, 8) + "/" + region + "/" + service + "/aws4_request",
                 StandardCharsets.UTF_8);
         return "X-Amz-Algorithm=AWS4-HMAC-SHA256"
                 + "&X-Amz-Credential=" + credential
@@ -229,13 +298,22 @@ public final class EnforcementFixtures {
     }
 
     /**
-     * Deletes a role, and first the policies it carries: Floci answers {@code DeleteConflict},
-     * "must detach all policies first", for a role holding either an inline or a managed one.
+     * Deletes a role, and first what IAM wants gone before it will: any instance profile holding
+     * it, then its managed attachments and its inline policies. Each of those is refused with its
+     * own {@code DeleteConflict} sentence, and the profile is reported ahead of the policies, so a
+     * teardown that left one in place would be told to remedy something else.
      */
     public static void removeRole(int port, String authorization, String roleName) {
         if (iam(port, authorization, "GetRole", "RoleName", roleName)
                 .extract().statusCode() == 404) {
             return;
+        }
+        for (String profileName : iam(port, authorization, "ListInstanceProfilesForRole",
+                "RoleName", roleName).statusCode(200).extract().xmlPath()
+                .getList("ListInstanceProfilesForRoleResponse.ListInstanceProfilesForRoleResult"
+                        + ".InstanceProfiles.member.InstanceProfileName", String.class)) {
+            iam(port, authorization, "RemoveRoleFromInstanceProfile",
+                    "InstanceProfileName", profileName, "RoleName", roleName).statusCode(200);
         }
         for (String policyName : iam(port, authorization, "ListRolePolicies", "RoleName", roleName)
                 .statusCode(200).extract().xmlPath()
@@ -372,6 +450,29 @@ public final class EnforcementFixtures {
     }
 
     /**
+     * Creates a versioned bucket holding {@code present.txt}, and {@code deleted.txt} under a delete
+     * marker, registering its removal with {@code cleanup} as soon as it exists, and returns its name.
+     * Both objects hold a two-line CSV body, so SelectObjectContent can read {@code present.txt}.
+     *
+     * @param signer a request signer, such as {@code S3RequestSigner}, for an identity allowed to
+     *               create, version, write to and remove the bucket
+     */
+    public static String createBucketWithDeleteMarker(PartitionCleanup cleanup, int port, Filter signer) {
+        String bucket = "missing-list-" + UUID.randomUUID().toString().substring(0, 8);
+        given().port(port).filter(signer).when().put("/" + bucket).then().statusCode(200);
+        cleanup.register(() -> removeBucket(port, signer, bucket));
+        given().port(port).filter(signer).contentType("application/xml")
+                .body("<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>")
+                .when().put("/" + bucket + "?versioning").then().statusCode(200);
+        for (String key : new String[] {"present.txt", "deleted.txt"}) {
+            given().port(port).filter(signer).contentType("text/plain").body("a,b\n1,2\n")
+                    .when().put("/" + bucket + "/" + key).then().statusCode(200);
+        }
+        given().port(port).filter(signer).when().delete("/" + bucket + "/deleted.txt").then().statusCode(204);
+        return bucket;
+    }
+
+    /**
      * Creates an SNS topic in the account {@code authorization} signs for, registering its deletion
      * with {@code cleanup} as soon as it exists, and returns its ARN.
      *
@@ -392,6 +493,32 @@ public final class EnforcementFixtures {
     public static void setTopicPolicy(int port, String authorization, String topicArn, String policy) {
         query(port, authorization, "SetTopicAttributes", "TopicArn", topicArn,
                 "AttributeName", "Policy", "AttributeValue", policy).statusCode(200);
+    }
+
+    /**
+     * Creates an SQS queue in the account {@code authorization} signs for, registering its deletion
+     * with {@code cleanup} as soon as it exists, and returns its URL.
+     *
+     * @param authorization an SQS-scoped header for the account the queue belongs to
+     */
+    public static String createQueue(PartitionCleanup cleanup, int port, String authorization, String name) {
+        String queueUrl = query(port, authorization, "CreateQueue", "QueueName", name)
+                .statusCode(200).extract().xmlPath().getString("CreateQueueResponse.CreateQueueResult.QueueUrl");
+        cleanup.register(() -> query(port, authorization, "DeleteQueue", "QueueUrl", queueUrl).statusCode(200));
+        return queueUrl;
+    }
+
+    /**
+     * Receives one message from a queue, waiting up to {@code waitSeconds} for it, and returns its
+     * body, or an empty string when none arrives.
+     *
+     * @param authorization an SQS-scoped header for the queue's owner
+     */
+    public static String receiveMessageBody(int port, String authorization, String queueUrl, int waitSeconds) {
+        return query(port, authorization, "ReceiveMessage", "QueueUrl", queueUrl,
+                "WaitTimeSeconds", String.valueOf(waitSeconds))
+                .statusCode(200).extract().xmlPath()
+                .getString("ReceiveMessageResponse.ReceiveMessageResult.Message.Body");
     }
 
     private static void addVersions(List<ObjectVersion> page, XmlPath listing, String element) {
@@ -421,6 +548,12 @@ public final class EnforcementFixtures {
             request = request.formParam(params[i], params[i + 1]);
         }
         return request.when().post("/").then();
+    }
+
+    /** A single-action, single-resource IAM statement, ready to place in a policy's Statement array. */
+    public static String statement(String effect, String action, String resource) {
+        return JsonNodeFactory.instance.objectNode().put("Effect", effect).put("Action", action)
+                .put("Resource", resource).toPrettyString();
     }
 
     private static RequestSpecification s3(int port, String authorization) {

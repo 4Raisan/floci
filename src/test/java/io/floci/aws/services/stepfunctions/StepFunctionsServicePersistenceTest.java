@@ -1,26 +1,29 @@
 package io.floci.aws.services.stepfunctions;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.PersistentStorage;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
+import io.floci.aws.services.kms.KmsService;
 import io.floci.aws.services.stepfunctions.model.Activity;
 import io.floci.aws.services.stepfunctions.model.ActivityTask;
 import io.floci.aws.services.stepfunctions.model.Execution;
 import io.floci.aws.services.stepfunctions.model.HistoryEvent;
 import io.floci.aws.services.stepfunctions.model.MockedTestCase;
 import io.floci.aws.services.stepfunctions.model.StateMachine;
+import io.floci.aws.testutil.LogCapture;
+import io.floci.core.storage.PersistentStorage;
+import io.floci.core.storage.StorageBackend;
 import jakarta.enterprise.inject.Instance;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mockito;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.nio.file.Path;
-import java.text.MessageFormat;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -31,16 +34,16 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
-import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
-import java.util.logging.Logger;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -114,11 +117,11 @@ class StepFunctionsServicePersistenceTest {
             history.add(succeeded);
             execution.setStatus("SUCCEEDED");
             execution.setOutput("{\"result\":true}");
-            invocation.<BiConsumer<Execution, List<HistoryEvent>>>getArgument(4)
+            invocation.<BiConsumer<Execution, List<HistoryEvent>>>getArgument(5)
                     .accept(execution, history);
             return null;
         }).when(aslExecutor).executeAsync(any(StateMachine.class), any(Execution.class), anyList(),
-                isNull(), any());
+                isNull(), any(DataKeyRenewal.class), any());
 
         StepFunctionsService beforeRestart = serviceWithStorage(storage);
         Execution started = beforeRestart.startExecution(STATE_MACHINE_ARN, "completed", "{}", "us-east-1");
@@ -130,6 +133,65 @@ class StepFunctionsServicePersistenceTest {
         assertEquals("SUCCEEDED", afterRestart.describeExecution(EXECUTION_ARN).getStatus());
         assertEquals("{\"result\":true}", afterRestart.describeExecution(EXECUTION_ARN).getOutput());
         assertHistoryEquals(expectedHistory, afterRestart.getExecutionHistory(EXECUTION_ARN));
+    }
+
+    @Test
+    void startedConfigurationSurvivesReloadAfterTheStateMachineChanges() {
+        PersistentTestStorageFactory storage = new PersistentTestStorageFactory(tempDir);
+        StateMachine stateMachine = stateMachine();
+        AccountAwareStorageBackend<StateMachine> machines = storage.create("stepfunctions",
+                "sfn-state-machines.json", new TypeReference<Map<String, StateMachine>>() {});
+        machines.putForAccount(DEFAULT_ACCOUNT, STATE_MACHINE_ARN, stateMachine);
+        Mockito.when(regionResolver.buildArn("states", "us-east-1", "execution:TestStateMachine:snapshot"))
+                .thenReturn(EXECUTION_ARN);
+        serviceWithStorage(storage).startExecution(STATE_MACHINE_ARN, "snapshot", "{}", "us-east-1");
+        StateMachine updated = stateMachine();
+        updated.setDefinition("{\"StartAt\":\"Later\",\"States\":{\"Later\":{\"Type\":\"Pass\",\"End\":true}}}");
+        updated.setRoleArn("arn:aws:iam::000000000000:role/later-role");
+        machines.putForAccount(DEFAULT_ACCOUNT, STATE_MACHINE_ARN, updated);
+        storage.flushAll();
+
+        StateMachine described = serviceWithStorage(new PersistentTestStorageFactory(tempDir))
+                .describeStateMachineForExecution(EXECUTION_ARN);
+
+        assertEquals(STATE_MACHINE_ARN, described.getStateMachineArn());
+        assertEquals(stateMachine.getDefinition(), described.getDefinition());
+        assertEquals(stateMachine.getRoleArn(), described.getRoleArn());
+    }
+
+    @Test
+    void anExecutionRecordedWithoutItsConfigurationFallsBackToTheStateMachine() {
+        SharedStorageFactory storage = new SharedStorageFactory();
+        executionStore(storage).putForAccount(DEFAULT_ACCOUNT, EXECUTION_ARN, running(EXECUTION_ARN));
+        StepFunctionsService service = serviceWithStorage(storage);
+
+        AwsException gone = assertThrows(AwsException.class,
+                () -> service.describeStateMachineForExecution(EXECUTION_ARN));
+        assertEquals("ExecutionDoesNotExist", gone.getErrorCode());
+
+        storage.create("stepfunctions", "sfn-state-machines.json",
+                new TypeReference<Map<String, StateMachine>>() {})
+                .putForAccount(DEFAULT_ACCOUNT, STATE_MACHINE_ARN, stateMachine());
+        assertEquals(stateMachine().getDefinition(),
+                service.describeStateMachineForExecution(EXECUTION_ARN).getDefinition());
+    }
+
+    @Test
+    void anActivitysEncryptionConfigurationIsKeptAfterReload() {
+        PersistentTestStorageFactory storage = new PersistentTestStorageFactory(tempDir);
+        String arn = "arn:aws:states:us-east-1:000000000000:activity:encrypted";
+        Mockito.when(regionResolver.buildArn("states", "us-east-1", "activity:encrypted")).thenReturn(arn);
+        ObjectNode configuration = JacksonConfig.jsonMapper().createObjectNode()
+                .put("type", "CUSTOMER_MANAGED_KMS_KEY")
+                .put("kmsKeyId", "arn:aws:kms:us-east-1:000000000000:key/5d8f2c1e-0000-4000-8000-000000000000");
+        List<EncryptionKey> checked = new ArrayList<>();
+        serviceWithStorage(storage).createActivity("encrypted", "us-east-1", Map.of(), configuration, checked::add);
+        storage.flushAll();
+
+        Activity reloaded = serviceWithStorage(new PersistentTestStorageFactory(tempDir)).describeActivity(arn);
+
+        assertEquals(configuration, reloaded.getEncryptionConfiguration());
+        assertEquals(List.of(new EncryptionKey(configuration.path("kmsKeyId").asString(), arn)), checked);
     }
 
     @Test
@@ -152,9 +214,19 @@ class StepFunctionsServicePersistenceTest {
                 new TypeReference<Map<String, StateMachine>>() {})
                 .putForAccount(DEFAULT_ACCOUNT, STATE_MACHINE_ARN, stateMachine);
         Execution started = beforeRestart.startExecution(STATE_MACHINE_ARN, "waiting", "{}", "us-east-1");
-        ActivityTask task = beforeRestart.getActivityTask(activity.getActivityArn(), "worker");
+        ActivityTask task = assertTimeoutPreemptively(Duration.ofSeconds(5),
+                () -> beforeRestart.getActivityTask(activity.getActivityArn(), "worker"));
         String taskToken = task.getTaskToken();
-        List<HistoryEvent> expectedHistory = new ArrayList<>(beforeRestart.getExecutionHistory(started.getExecutionArn()));
+        List<HistoryEvent> liveHistory = beforeRestart.getExecutionHistory(started.getExecutionArn());
+        await().atMost(Duration.ofSeconds(5)).until(() -> {
+            synchronized (liveHistory) {
+                return "ActivityStarted".equals(liveHistory.getLast().getType());
+            }
+        });
+        List<HistoryEvent> expectedHistory;
+        synchronized (liveHistory) {
+            expectedHistory = new ArrayList<>(liveHistory);
+        }
         storage.flushAll();
         realExecutor.stop();
 
@@ -222,22 +294,15 @@ class StepFunctionsServicePersistenceTest {
         executions.putForAccount(OTHER_ACCOUNT, OTHER_ACCOUNT_EXECUTION_ARN,
                 running(OTHER_ACCOUNT_EXECUTION_ARN));
 
-        List<LogRecord> logRecords = new ArrayList<>();
-        Handler collector = collectorInto(logRecords);
-        Logger serviceLogger = Logger.getLogger(StepFunctionsService.class.getName());
-        serviceLogger.addHandler(collector);
-        try {
-            serviceWithStorage(storage).abortAbandonedExecutions();
-        } finally {
-            serviceLogger.removeHandler(collector);
-        }
+        List<LogRecord> logRecords = LogCapture.capture(StepFunctionsService.class,
+                () -> serviceWithStorage(storage).abortAbandonedExecutions());
 
         List<LogRecord> warnings = warningsIn(logRecords);
         assertEquals(1, warnings.size(),
                 "expected one WARN record for the sweep, got: " + formattedAll(logRecords));
-        assertTrue(formatted(warnings.getFirst()).contains("1"),
+        assertTrue(LogCapture.formatted(warnings.getFirst()).contains("1"),
                 "expected the WARN record to name how many executions were aborted, got: "
-                        + formatted(warnings.getFirst()));
+                        + LogCapture.formatted(warnings.getFirst()));
 
         Optional<Execution> owned =
                 executions.getForAccount(OTHER_ACCOUNT, OTHER_ACCOUNT_EXECUTION_ARN);
@@ -271,15 +336,8 @@ class StepFunctionsServicePersistenceTest {
 
         // Nothing is RUNNING any more, so the second sweep retires nothing and says nothing: a WARN
         // on every clean boot is the noise the repo's logging rule forbids.
-        List<LogRecord> logRecords = new ArrayList<>();
-        Handler collector = collectorInto(logRecords);
-        Logger serviceLogger = Logger.getLogger(StepFunctionsService.class.getName());
-        serviceLogger.addHandler(collector);
-        try {
-            afterRestart.abortAbandonedExecutions();
-        } finally {
-            serviceLogger.removeHandler(collector);
-        }
+        List<LogRecord> logRecords = LogCapture.capture(StepFunctionsService.class,
+                afterRestart::abortAbandonedExecutions);
         assertEquals(List.of(), warningsIn(logRecords),
                 "expected no WARN record from a sweep that found nothing RUNNING, got: "
                         + formattedAll(logRecords));
@@ -298,25 +356,6 @@ class StepFunctionsServicePersistenceTest {
         verifyNoInteractions(aslExecutor, mockLoader, regionResolver);
     }
 
-    private static Handler collectorInto(List<LogRecord> records) {
-        Handler collector = new Handler() {
-            @Override
-            public void publish(LogRecord record) {
-                records.add(record);
-            }
-
-            @Override
-            public void flush() {
-            }
-
-            @Override
-            public void close() {
-            }
-        };
-        collector.setLevel(Level.ALL);
-        return collector;
-    }
-
     private static List<LogRecord> warningsIn(List<LogRecord> records) {
         // The level is compared by value: under JBoss LogManager the record carries its own WARN
         // instance, not the java.util.logging constant.
@@ -326,7 +365,7 @@ class StepFunctionsServicePersistenceTest {
     }
 
     private static List<String> formattedAll(List<LogRecord> records) {
-        return records.stream().map(StepFunctionsServicePersistenceTest::formatted).toList();
+        return records.stream().map(LogCapture::formatted).toList();
     }
 
     /**
@@ -337,15 +376,6 @@ class StepFunctionsServicePersistenceTest {
         assertNotNull(stopDate);
         assertTrue(stopDate > EPOCH_SECONDS_2023_11_14 && stopDate < EPOCH_SECONDS_2100_01_01,
                 "stopDate is not a plausible epoch-seconds instant: " + stopDate);
-    }
-
-    /** The record as a reader sees it, whether the handler receives it formatted or as a pattern. */
-    private static String formatted(LogRecord record) {
-        Object[] parameters = record.getParameters();
-        if (parameters == null || parameters.length == 0) {
-            return String.valueOf(record.getMessage());
-        }
-        return MessageFormat.format(record.getMessage(), parameters);
     }
 
     private static Execution running(String executionArn) {
@@ -384,7 +414,7 @@ class StepFunctionsServicePersistenceTest {
 
         private RestartableAslExecutor(Instance<StepFunctionsService> serviceInstance) {
             super(null, null, null, null, null, null, null, null, null, null, null,
-                null, null, null, new ObjectMapper(), null, serviceInstance, null, null, null);
+                null, null, null, JacksonConfig.jsonMapper(), null, serviceInstance, null, null, null);
         }
 
         private boolean awaitCompletion() {
@@ -398,9 +428,9 @@ class StepFunctionsServicePersistenceTest {
 
         @Override
         public void executeAsync(StateMachine stateMachine, Execution execution,
-                                 List<HistoryEvent> history, MockedTestCase mockedTestCase,
+                                 List<HistoryEvent> history, MockedTestCase mockedTestCase, DataKeyRenewal dataKey,
                                  BiConsumer<Execution, List<HistoryEvent>> onUpdate) {
-            super.executeAsync(stateMachine, execution, history, mockedTestCase,
+            super.executeAsync(stateMachine, execution, history, mockedTestCase, dataKey,
                     (updatedExecution, updatedHistory) -> {
                         try {
                             onUpdate.accept(updatedExecution, updatedHistory);
@@ -435,7 +465,9 @@ class StepFunctionsServicePersistenceTest {
 
     private StepFunctionsService serviceWithStorage(StorageFactory storage, AslExecutor executor) {
         return new StepFunctionsService(storage, regionResolver, executor,
-                new ObjectMapper(), mockLoader, Mockito.mock(StepFunctionsEventPublisher.class));
+                JacksonConfig.jsonMapper(), mockLoader, Mockito.mock(StepFunctionsEventPublisher.class),
+                Mockito.mock(KmsService.class),
+                Mockito.mock(StepFunctionsKeyAuthorizer.class));
     }
 
     private static AccountAwareStorageBackend<Execution> executionStore(StorageFactory storage) {

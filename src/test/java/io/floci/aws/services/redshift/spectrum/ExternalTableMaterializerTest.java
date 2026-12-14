@@ -11,6 +11,7 @@ import io.floci.aws.services.glue.model.Table;
 import io.floci.aws.services.iam.IamService;
 import io.floci.aws.services.iam.model.CallerContext;
 import io.floci.aws.services.iam.model.IamRole;
+import io.floci.aws.services.lakeformation.LakeFormationAuthorizer;
 import io.floci.aws.services.s3.S3Service;
 import io.floci.aws.services.s3.model.S3Object;
 import org.junit.jupiter.api.BeforeEach;
@@ -77,6 +78,8 @@ class ExternalTableMaterializerTest {
     private IamService iam;
     private RecordingBackend backend;
     private ExternalTableMaterializer materializer;
+    private EmulatorConfig config;
+    private LakeFormationAuthorizer lakeFormation;
 
     private static final class RecordingBackend implements BackendSql {
         private final List<String> statements = new ArrayList<>();
@@ -115,28 +118,71 @@ class ExternalTableMaterializerTest {
         when(role.getArn()).thenReturn("arn:aws:iam::000000000000:role/R");
         when(role.getAssumeRolePolicyDocument()).thenReturn(TRUST_POLICY);
         when(iam.findRole(ACCOUNT, "R")).thenReturn(Optional.of(role));
-        EmulatorConfig config = mock(EmulatorConfig.class, Answers.RETURNS_DEEP_STUBS);
+        config = mock(EmulatorConfig.class, Answers.RETURNS_DEEP_STUBS);
+        lakeFormation = mock(LakeFormationAuthorizer.class);
         when(config.services().redshift().spectrumMaxRows()).thenReturn(1000L);
         when(config.defaultRegion()).thenReturn("us-east-1");
         when(duck.query(anyString(), any(), anyString())).thenReturn(List.of());
         backend = new RecordingBackend();
-        materializer = new ExternalTableMaterializer(duck, glue, s3, iam, config);
+        materializer = new ExternalTableMaterializer(duck, glue, s3, iam, config, lakeFormation);
         when(s3.openObjectStream(eq(ExternalTableMaterializer.SCRATCH_BUCKET), anyString(), isNull()))
                 .thenReturn(new ByteArrayInputStream("id,name\n1,Alice\n2,Bob\n".getBytes(StandardCharsets.UTF_8)));
         S3Object icebergMetadata = new S3Object("bucket", "events/metadata/v1.json",
                 "{\"current-snapshot-id\":\"1\",\"snapshots\":[{\"snapshot-id\":\"1\","
                         .concat("\"manifest-list\":\"s3://bucket/events/metadata/snap*.avro\"}]}")
-                        .getBytes(StandardCharsets.UTF_8), "application/json");
+                        .getBytes(StandardCharsets.UTF_8), "application/json", "metadata-etag");
         when(s3.getObject(eq("bucket"), argThat(key -> key.startsWith("events/metadata/"))))
                 .thenReturn(icebergMetadata);
+        when(s3.headObject(eq("bucket"), argThat(key -> key.startsWith("events/metadata/"))))
+                .thenReturn(metadataHead("metadata-etag"));
         when(s3.listObjectsWithPrefixes(eq("bucket"), eq("events/"), eq(""), eq(1000), any(), any()))
                 .thenReturn(new S3Service.ListObjectsResult(
                         List.of(new S3Object("bucket", "events/p1.csv", new byte[]{1}, "text/csv", "etag1")),
                         List.of(), false, null));
         when(s3.isAuthEnforced()).thenReturn(false);
+        when(s3.checksAccess()).thenReturn(false);
         when(s3.listObjectsWithPrefixes(eq(ExternalTableMaterializer.SCRATCH_BUCKET), eq("spectrum-"), eq(""),
                 eq(1000), any(), any()))
                 .thenReturn(new S3Service.ListObjectsResult(List.of(), List.of(), false, null));
+    }
+
+    @Test
+    void lakeFormationIsNotConsultedWhenEnforcementIsOff() {
+        when(glue.getTable("lake", "events")).thenReturn(csvTable());
+        materializer.ensureCurrent(backend, session(false), BINDING, "events");
+        verify(lakeFormation, never()).canSelect(anyString(), anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void lakeFormationGrantAllowsTheQuery() {
+        when(config.services().redshift().spectrumLakeFormationEnforcement()).thenReturn(true);
+        when(glue.getTable("lake", "events")).thenReturn(csvTable());
+        when(lakeFormation.canSelect(ACCOUNT, BINDING.iamRoleArn(), "lake", "events")).thenReturn(true);
+        assertEquals(ExternalTableMaterializer.Outcome.LOADED,
+                materializer.ensureCurrent(backend, session(false), BINDING, "events"));
+    }
+
+    @Test
+    void lakeFormationRefusalDeniesWithInsufficientPrivilege() {
+        when(config.services().redshift().spectrumLakeFormationEnforcement()).thenReturn(true);
+        when(glue.getTable("lake", "events")).thenReturn(csvTable());
+        SpectrumSqlException denied = assertThrows(SpectrumSqlException.class,
+                () -> materializer.ensureCurrent(backend, session(false), BINDING, "events"));
+        assertEquals("42501", denied.sqlState());
+        assertThat(denied.getMessage(), containsString("Lake Formation"));
+    }
+
+    @Test
+    void revokeDeniesATableAlreadyLoadedIntoTheBackend() {
+        when(config.services().redshift().spectrumLakeFormationEnforcement()).thenReturn(true);
+        when(glue.getTable("lake", "events")).thenReturn(csvTable());
+        when(lakeFormation.canSelect(ACCOUNT, BINDING.iamRoleArn(), "lake", "events")).thenReturn(true);
+        materializer.ensureCurrent(backend, session(false), BINDING, "events");
+        assertEquals(ExternalTableMaterializer.Outcome.CURRENT,
+                materializer.ensureCurrent(backend, session(false), BINDING, "events"));
+        when(lakeFormation.canSelect(ACCOUNT, BINDING.iamRoleArn(), "lake", "events")).thenReturn(false);
+        assertThrows(SpectrumSqlException.class,
+                () -> materializer.ensureCurrent(backend, session(false), BINDING, "events"));
     }
 
     @Test
@@ -212,6 +258,7 @@ class ExternalTableMaterializerTest {
         Table table = icebergTable("s3://bucket/events/metadata/v[1].json");
         when(glue.getTable("lake", "events")).thenReturn(table);
         when(s3.isAuthEnforced()).thenReturn(true);
+        when(s3.checksAccess()).thenReturn(true);
         when(duck.query(anyString(), any(), startsWith("ASIA"), anyString(), anyString())).thenAnswer(invocation -> {
             String sql = invocation.getArgument(0);
             if (!sql.contains("status IN ('ADDED', 'EXISTING')") || sql.contains("content = 'DATA'")) {
@@ -233,7 +280,8 @@ class ExternalTableMaterializerTest {
                 () -> materializer.ensureCurrent(backend, session(false), BINDING, "events"));
 
         assertThat(exception.sqlState(), equalTo("42501"));
-        verify(duck).query(argThat(sql -> sql.contains("iceberg_metadata('s3://bucket/events/metadata/v[[]1].json')")),
+        verify(duck).query(argThat(sql -> sql.contains(
+                "iceberg_metadata('s3://bucket/events/metadata/v[[]1].json', snapshot_from_id = 1)")),
                 any(), startsWith("ASIA"), anyString(), anyString());
         verify(duck, never()).execute(anyString(), any(), anyString(), anyString());
     }
@@ -242,6 +290,7 @@ class ExternalTableMaterializerTest {
     void coldLoadWithAuthEnforcedTransfersWithTheRoleSessionCredentials() {
         when(glue.getTable("lake", "events")).thenReturn(csvTable());
         when(s3.isAuthEnforced()).thenReturn(true);
+        when(s3.checksAccess()).thenReturn(true);
         when(iam.resolvePrincipalContext(BINDING.iamRoleArn())).thenReturn(CallerContext.of(List.of("""
                 {"Version":"2012-10-17","Statement":[
                   {"Effect":"Allow","Action":["s3:ListBucket","s3:GetObject"],"Resource":"*"}
@@ -262,6 +311,7 @@ class ExternalTableMaterializerTest {
     void transferDenialDuringColdLoadReturns42501() {
         when(glue.getTable("lake", "events")).thenReturn(csvTable());
         when(s3.isAuthEnforced()).thenReturn(true);
+        when(s3.checksAccess()).thenReturn(true);
         when(iam.resolvePrincipalContext(BINDING.iamRoleArn())).thenReturn(CallerContext.of(List.of("""
                 {"Version":"2012-10-17","Statement":[
                   {"Effect":"Allow","Action":["s3:ListBucket","s3:GetObject"],"Resource":"*"}
@@ -281,6 +331,7 @@ class ExternalTableMaterializerTest {
         Table table = icebergTable("s3://bucket/events/metadata/v1.json");
         when(glue.getTable("lake", "events")).thenReturn(table);
         when(s3.isAuthEnforced()).thenReturn(true);
+        when(s3.checksAccess()).thenReturn(true);
         when(iam.resolvePrincipalContext(BINDING.iamRoleArn())).thenReturn(CallerContext.of(List.of("""
                 {"Version":"2012-10-17","Statement":[
                   {"Effect":"Allow","Action":["s3:ListBucket","s3:GetObject"],"Resource":"*"}
@@ -298,6 +349,7 @@ class ExternalTableMaterializerTest {
     void unrelatedExecutionErrorDuringColdLoadReturns58030() {
         when(glue.getTable("lake", "events")).thenReturn(csvTable());
         when(s3.isAuthEnforced()).thenReturn(true);
+        when(s3.checksAccess()).thenReturn(true);
         when(iam.resolvePrincipalContext(BINDING.iamRoleArn())).thenReturn(CallerContext.of(List.of("""
                 {"Version":"2012-10-17","Statement":[
                   {"Effect":"Allow","Action":["s3:ListBucket","s3:GetObject"],"Resource":"*"}
@@ -316,6 +368,7 @@ class ExternalTableMaterializerTest {
     void conversionErrorCarrying403InScratchPathReturns58030() {
         when(glue.getTable("lake", "events")).thenReturn(csvTable());
         when(s3.isAuthEnforced()).thenReturn(true);
+        when(s3.checksAccess()).thenReturn(true);
         when(iam.resolvePrincipalContext(BINDING.iamRoleArn())).thenReturn(CallerContext.of(List.of("""
                 {"Version":"2012-10-17","Statement":[
                   {"Effect":"Allow","Action":["s3:ListBucket","s3:GetObject"],"Resource":"*"}
@@ -336,6 +389,7 @@ class ExternalTableMaterializerTest {
     void conversionErrorOnFailedValueContaining403Returns58030() {
         when(glue.getTable("lake", "events")).thenReturn(csvTable());
         when(s3.isAuthEnforced()).thenReturn(true);
+        when(s3.checksAccess()).thenReturn(true);
         when(iam.resolvePrincipalContext(BINDING.iamRoleArn())).thenReturn(CallerContext.of(List.of("""
                 {"Version":"2012-10-17","Statement":[
                   {"Effect":"Allow","Action":["s3:ListBucket","s3:GetObject"],"Resource":"*"}
@@ -356,6 +410,7 @@ class ExternalTableMaterializerTest {
         Table table = icebergTable("s3://bucket/events/metadata/v1.json");
         when(glue.getTable("lake", "events")).thenReturn(table);
         when(s3.isAuthEnforced()).thenReturn(true);
+        when(s3.checksAccess()).thenReturn(true);
         when(duck.query(anyString(), any(), startsWith("ASIA"), anyString(), anyString())).thenAnswer(invocation -> {
             String sql = invocation.getArgument(0);
             if (sql.contains("read_avro")) {
@@ -435,6 +490,7 @@ class ExternalTableMaterializerTest {
     void deniesAListedObjectUsingItsExactKeyBeforeDuckDbReadsIt() {
         when(glue.getTable("lake", "events")).thenReturn(csvTable());
         when(s3.isAuthEnforced()).thenReturn(true);
+        when(s3.checksAccess()).thenReturn(true);
         S3Object publicObject = new S3Object("bucket", "events/public.csv", new byte[]{1}, "text/csv", "etag1");
         S3Object privateObject = new S3Object("bucket", "events/private.csv", new byte[]{2}, "text/csv", "etag2");
         when(s3.listObjectsWithPrefixes(eq("bucket"), eq("events/"), eq(""), eq(1000), any(), any()))
@@ -596,6 +652,89 @@ class ExternalTableMaterializerTest {
         assertThat(swap, not(containsString("DROP TABLE IF EXISTS \"analytics\".\"events\"")));
     }
 
+    @Test
+    void renamingADatabasePreservesSavedDefinitionsSoNextReloadRefillsInPlace() {
+        when(glue.getTable("lake", "events")).thenReturn(csvTable());
+        materializer.ensureCurrent(backend, session(false), BINDING, "events");
+
+        materializer.renameDatabase(BINDING.clusterKey(), "dev", "dw");
+
+        assertThat(materializer.loadedTables(BINDING.clusterKey(), "dev", "analytics").isEmpty(), equalTo(true));
+        assertThat(materializer.loadedTables(BINDING.clusterKey(), "dw", "analytics").contains("events"), equalTo(true));
+
+        SpectrumSession dwSession = new SpectrumSession(ACCOUNT, BINDING.clusterKey(), "dw",
+                List.of(BINDING.iamRoleArn()), false);
+        ExternalSchemaBinding dwBinding = BINDING.withDatabaseName("dw");
+        backend.statements.clear();
+        assertThat(materializer.ensureCurrent(backend, dwSession, dwBinding, "events"),
+                equalTo(ExternalTableMaterializer.Outcome.CURRENT));
+        assertThat(backend.statements.isEmpty(), equalTo(true));
+
+        forceReload();
+        assertThat(materializer.ensureCurrent(backend, dwSession, dwBinding, "events"),
+                equalTo(ExternalTableMaterializer.Outcome.LOADED));
+        String swap = backend.statements.getLast();
+        assertThat(swap, containsString("TRUNCATE \"analytics\".\"events\""));
+        assertThat(swap, not(containsString("DROP TABLE IF EXISTS \"analytics\".\"events\"")));
+    }
+
+    @Test
+    void renamingADatabaseClearsStaleEntriesUnderTargetName() {
+        when(glue.getTable("lake", "events")).thenReturn(csvTable());
+        SpectrumSession dwSession = new SpectrumSession(ACCOUNT, BINDING.clusterKey(), "dw",
+                List.of(BINDING.iamRoleArn()), false);
+        ExternalSchemaBinding dwStaleBinding = new ExternalSchemaBinding(ACCOUNT, BINDING.clusterKey(),
+                "dw", "stale_schema", "lake", BINDING.iamRoleArn());
+        materializer.ensureCurrent(backend, dwSession, dwStaleBinding, "events");
+        assertThat(materializer.loadedTables(BINDING.clusterKey(), "dw", "stale_schema").contains("events"),
+                equalTo(true));
+
+        Map<String, ExternalTableMaterializer.TableSnapshot> staleSnapshot =
+                materializer.snapshotDatabase(BINDING.clusterKey(), "dw");
+        // A table loaded into "dw" after the snapshot (e.g. from another connection after ALTER DATABASE)
+        // must survive the rename cleanup.
+        ExternalSchemaBinding dwFreshBinding = new ExternalSchemaBinding(ACCOUNT, BINDING.clusterKey(),
+                "dw", "fresh_schema", "lake", BINDING.iamRoleArn());
+        materializer.ensureCurrent(backend, dwSession, dwFreshBinding, "events");
+
+        materializer.ensureCurrent(backend, session(false), BINDING, "events");
+        materializer.renameDatabase(BINDING.clusterKey(), "dev", "dw", staleSnapshot);
+
+        assertThat(materializer.loadedTables(BINDING.clusterKey(), "dw", "stale_schema").isEmpty(), equalTo(true));
+        assertThat(materializer.loadedTables(BINDING.clusterKey(), "dw", "fresh_schema").contains("events"),
+                equalTo(true));
+        assertThat(materializer.loadedTables(BINDING.clusterKey(), "dw", "analytics").contains("events"), equalTo(true));
+    }
+
+    @Test
+    void renamingADatabaseDoesNotAffectAnotherDatabaseWhoseNameContainsPipe() {
+        when(glue.getTable("lake", "events")).thenReturn(csvTable());
+        SpectrumSession pipeSession = new SpectrumSession(ACCOUNT, BINDING.clusterKey(), "dev|other",
+                List.of(BINDING.iamRoleArn()), false);
+        ExternalSchemaBinding pipeBinding = BINDING.withDatabaseName("dev|other");
+
+        materializer.ensureCurrent(backend, session(false), BINDING, "events");
+        materializer.ensureCurrent(backend, pipeSession, pipeBinding, "events");
+
+        materializer.renameDatabase(BINDING.clusterKey(), "dev", "dw");
+
+        assertThat(materializer.loadedTables(BINDING.clusterKey(), "dw", "analytics").contains("events"), equalTo(true));
+        assertThat(materializer.loadedTables(BINDING.clusterKey(), "dev|other", "analytics").contains("events"),
+                equalTo(true));
+
+        backend.statements.clear();
+        assertThat(materializer.ensureCurrent(backend, pipeSession, pipeBinding, "events"),
+                equalTo(ExternalTableMaterializer.Outcome.CURRENT));
+        assertThat(backend.statements.isEmpty(), equalTo(true));
+
+        forceReload();
+        assertThat(materializer.ensureCurrent(backend, pipeSession, pipeBinding, "events"),
+                equalTo(ExternalTableMaterializer.Outcome.LOADED));
+        String swap = backend.statements.getLast();
+        assertThat(swap, containsString("TRUNCATE \"analytics\".\"events\""));
+        assertThat(swap, not(containsString("DROP TABLE IF EXISTS \"analytics\".\"events\"")));
+    }
+
     private void forceReload() {
         when(s3.listObjectsWithPrefixes(eq("bucket"), eq("events/"), eq(""), eq(1000), any(), any()))
                 .thenReturn(new S3Service.ListObjectsResult(
@@ -636,8 +775,66 @@ class ExternalTableMaterializerTest {
 
         materializer.ensureCurrent(backend, session(false), BINDING, "events");
 
-        verify(duck).execute(argThat(sql -> sql.contains("iceberg_scan('s3://bucket/events/metadata/v[[]1].json')")),
+        verify(duck).execute(argThat(sql -> sql.contains(
+                        "iceberg_scan('s3://bucket/events/metadata/v[[]1].json', snapshot_from_id = 1)")),
                 any(), anyString(), eq(ACCOUNT));
+    }
+
+    @Test
+    void failsTheQueryWhenIcebergMetadataChangesBeforeTheScan() {
+        when(glue.getTable("lake", "events")).thenReturn(icebergTable("s3://bucket/events/metadata/v1.json"));
+        when(s3.headObject(eq("bucket"), argThat(key -> key.startsWith("events/metadata/"))))
+                .thenReturn(metadataHead("metadata-etag"), metadataHead("overwritten-etag"));
+
+        SpectrumSqlException exception = assertThrows(SpectrumSqlException.class,
+                () -> materializer.ensureCurrent(backend, session(false), BINDING, "events"));
+
+        assertThat(exception.sqlState(), equalTo("XX000"));
+        verify(duck, never()).execute(anyString(), any(), anyString(), anyString());
+    }
+
+    @Test
+    void failsTheQueryWhenIcebergMetadataChangesDuringTheScan() {
+        when(glue.getTable("lake", "events")).thenReturn(icebergTable("s3://bucket/events/metadata/v1.json"));
+        when(s3.headObject(eq("bucket"), argThat(key -> key.startsWith("events/metadata/"))))
+                .thenReturn(metadataHead("metadata-etag"), metadataHead("metadata-etag"),
+                        metadataHead("overwritten-etag"));
+
+        SpectrumSqlException exception = assertThrows(SpectrumSqlException.class,
+                () -> materializer.ensureCurrent(backend, session(false), BINDING, "events"));
+
+        assertThat(exception.sqlState(), equalTo("XX000"));
+        verify(duck).execute(anyString(), any(), anyString(), anyString());
+    }
+
+    @Test
+    void failsTheQueryWhenIcebergMetadataChangesAfterTheDataFilesWereListed() {
+        when(glue.getTable("lake", "events")).thenReturn(icebergTable("s3://bucket/events/metadata/v1.json"));
+        when(s3.headObject(eq("bucket"), argThat(key -> key.startsWith("events/metadata/"))))
+                .thenReturn(metadataHead("overwritten-etag"));
+
+        SpectrumSqlException exception = assertThrows(SpectrumSqlException.class,
+                () -> materializer.ensureCurrent(backend, session(false), BINDING, "events"));
+
+        assertThat(exception.sqlState(), equalTo("XX000"));
+        verify(s3, times(1)).headObject(eq("bucket"), argThat(key -> key.startsWith("events/metadata/")));
+        verify(duck, never()).execute(anyString(), any(), anyString(), anyString());
+    }
+
+    @Test
+    void failsTheQueryWhenIcebergMetadataIsDeletedDuringTheQuery() {
+        when(glue.getTable("lake", "events")).thenReturn(icebergTable("s3://bucket/events/metadata/v1.json"));
+        when(s3.headObject(eq("bucket"), argThat(key -> key.startsWith("events/metadata/"))))
+                .thenThrow(new AwsException("NoSuchKey", "The specified key does not exist.", 404));
+
+        SpectrumSqlException exception = assertThrows(SpectrumSqlException.class,
+                () -> materializer.ensureCurrent(backend, session(false), BINDING, "events"));
+
+        assertThat(exception.sqlState(), equalTo("XX000"));
+    }
+
+    private static S3Object metadataHead(String eTag) {
+        return new S3Object("bucket", "events/metadata/v1.json", new byte[0], "application/json", eTag);
     }
 
     @Test
@@ -786,6 +983,7 @@ class ExternalTableMaterializerTest {
     void listsWithTheTableLocationPrefixSoPrefixConditionsApply() {
         when(glue.getTable("lake", "events")).thenReturn(csvTable());
         when(s3.isAuthEnforced()).thenReturn(true);
+        when(s3.checksAccess()).thenReturn(true);
         when(iam.resolvePrincipalContext(BINDING.iamRoleArn())).thenReturn(CallerContext.of(List.of("""
                 {"Version":"2012-10-17","Statement":[
                   {"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::bucket",
@@ -801,6 +999,7 @@ class ExternalTableMaterializerTest {
     void deniesListingWhenThePrefixConditionDoesNotMatchTheTableLocation() {
         when(glue.getTable("lake", "events")).thenReturn(csvTable());
         when(s3.isAuthEnforced()).thenReturn(true);
+        when(s3.checksAccess()).thenReturn(true);
         when(iam.resolvePrincipalContext(BINDING.iamRoleArn())).thenReturn(CallerContext.of(List.of("""
                 {"Version":"2012-10-17","Statement":[
                   {"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::bucket",
@@ -1050,6 +1249,7 @@ class ExternalTableMaterializerTest {
         Partition partition = parquetPartition(table);
         when(glue.getPartitions("lake", "events")).thenReturn(List.of(partition));
         when(s3.isAuthEnforced()).thenReturn(true);
+        when(s3.checksAccess()).thenReturn(true);
         when(iam.resolvePrincipalContext(BINDING.iamRoleArn())).thenReturn(CallerContext.of(List.of("""
                 {"Version":"2012-10-17","Statement":[
                   {"Effect":"Allow","Action":["s3:ListBucket","s3:GetObject"],"Resource":"*"}

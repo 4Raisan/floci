@@ -1,6 +1,8 @@
 package io.floci.aws.core.common;
 
 import jakarta.ws.rs.container.ContainerRequestContext;
+import jakarta.ws.rs.core.HttpHeaders;
+import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.MultivaluedHashMap;
 import jakarta.ws.rs.core.MultivaluedMap;
 import jakarta.ws.rs.core.UriInfo;
@@ -23,6 +25,35 @@ public final class ResteasyRequests {
     private ResteasyRequests() {
     }
 
+    /** A blank Content-Type has no media type. RESTEasy would try to parse the empty value. */
+    public static MediaType mediaType(ContainerRequestContext ctx) {
+        String contentType = ctx.getHeaderString(HttpHeaders.CONTENT_TYPE);
+        return contentType != null && contentType.isBlank() ? null : ctx.getMediaType();
+    }
+
+    /** The same blank-header handling for a JAX-RS resource with injected headers. */
+    public static MediaType mediaType(HttpHeaders headers) {
+        String contentType = headers.getHeaderString(HttpHeaders.CONTENT_TYPE);
+        return contentType != null && contentType.isBlank() ? null : headers.getMediaType();
+    }
+
+    /**
+     * Whether a request's media type says its body is CBOR, under either name AWS gives it. IAM and a resource
+     * that reads a body IAM also reads ask this one question, so the two never take the same body differently.
+     */
+    public static boolean isCbor(MediaType mediaType) {
+        return mediaType != null
+                && "application".equalsIgnoreCase(mediaType.getType())
+                && ("cbor".equalsIgnoreCase(mediaType.getSubtype())
+                        || "x-amz-cbor-1.1".equalsIgnoreCase(mediaType.getSubtype()));
+    }
+
+    /** The JAX-RS context of the request this thread is serving, or null off one. */
+    public static ContainerRequestContext current() {
+        ResteasyReactiveRequestContext request = CurrentRequestManager.get();
+        return request == null ? null : request.getContainerRequestContext();
+    }
+
     /** The RESTEasy Reactive context under a JAX-RS one, or null for a synthetic context. */
     public static ResteasyReactiveRequestContext of(ContainerRequestContext ctx) {
         return ctx instanceof ResteasyReactiveContainerRequestContext container
@@ -43,6 +74,12 @@ public final class ResteasyRequests {
     public static MultivaluedMap<String, String> queryParameters(UriInfo uriInfo) {
         ResteasyReactiveRequestContext request = CurrentRequestManager.get();
         return request != null ? queryParameters(request) : uriInfo.getQueryParameters();
+    }
+
+    /** The query string as the client sent it, read without building the absolute request URI. */
+    public static String rawQuery(UriInfo uriInfo) {
+        ResteasyReactiveRequestContext request = CurrentRequestManager.get();
+        return request != null ? request.serverRequest().query() : uriInfo.getRequestUri().getRawQuery();
     }
 
     private static MultivaluedMap<String, String> queryParameters(ResteasyReactiveRequestContext request) {

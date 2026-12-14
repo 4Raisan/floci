@@ -4,11 +4,14 @@ import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.config.LocalStackParity;
 import io.floci.aws.core.common.AwsPartitions;
 import io.floci.aws.core.common.AwsRegions;
+import io.floci.aws.core.common.DomainNames;
+import io.floci.aws.core.common.RequestContext;
 import io.floci.aws.core.common.RequestHost;
 import io.floci.aws.core.common.RequestUriRewrite;
 import io.floci.aws.core.common.ResteasyRequests;
 import io.floci.aws.core.common.dns.EmbeddedDnsServer;
 import io.floci.aws.core.common.docker.ContainerDetector;
+import io.floci.aws.lifecycle.ControlPlaneNotFoundFilter;
 import io.floci.aws.services.apigateway.ApiGatewayCustomDomainFilter;
 import io.floci.aws.services.cloudfront.CloudFrontDistributionFilter;
 import io.floci.aws.services.cognito.CognitoCustomDomainFilter;
@@ -24,7 +27,9 @@ import jakarta.ws.rs.ext.Provider;
 import java.net.URI;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 
@@ -37,6 +42,7 @@ public class S3VirtualHostFilter implements ContainerRequestFilter {
 
     private final String baseHostname;
     private final Instance<S3Service> s3ServiceInstance;
+    private final RequestContext requestState;
 
     /**
      * Hostname suffixes for which a bare {@code s3.<suffix>} Host header is Floci's own
@@ -63,6 +69,7 @@ public class S3VirtualHostFilter implements ContainerRequestFilter {
             "execute-api",      // ApiGatewayExecuteApiHostFilter: <api-id>.execute-api[.<region>].<host>
             "lambda-url",       // LambdaUrlRoutingFilter: <url-id>.lambda-url.<region>.<host>
             "lambda-web",       // LambdaWebDataPlane: <id>.<shard>.lambda-web.<region>.<host>, <id>.lambda-web.global.<host>
+            "events-webhook",   // EventBridgeV2WebhookDataPlane: <id>.c01.events-webhook.<region>.<host>
             "emr-serverless",   // emr-serverless.<host>, an EMR Serverless endpoint, never a bucket
             "cloudfront");      // CloudFrontDistributionFilter: <dist-id>.cloudfront.net
 
@@ -74,13 +81,14 @@ public class S3VirtualHostFilter implements ContainerRequestFilter {
 
     @Inject
     public S3VirtualHostFilter(EmulatorConfig config, ContainerDetector containerDetector,
-                               Instance<S3Service> s3ServiceInstance) {
+                               Instance<S3Service> s3ServiceInstance, RequestContext requestState) {
         this.baseHostname = config.hostname()
                 .orElseGet(() -> containerDetector.isRunningInContainer()
                         ? EmbeddedDnsServer.DEFAULT_SUFFIX
                         : extractHostnameFromUrl(config.baseUrl()));
         this.serviceHostSuffixes = buildServiceHostSuffixes(config.hostname(), LocalStackParity.withDnsSuffixes(config.dns().extraSuffixes()));
         this.s3ServiceInstance = s3ServiceInstance;
+        this.requestState = requestState;
     }
 
     S3VirtualHostFilter() {
@@ -91,12 +99,14 @@ public class S3VirtualHostFilter implements ContainerRequestFilter {
         this.baseHostname = hostname.orElse("localhost");
         this.serviceHostSuffixes = buildServiceHostSuffixes(hostname, extraSuffixes);
         this.s3ServiceInstance = null;
+        this.requestState = new RequestContext();
     }
 
     S3VirtualHostFilter(Instance<S3Service> s3ServiceInstance) {
         this.baseHostname = "localhost";
         this.serviceHostSuffixes = buildServiceHostSuffixes(Optional.empty(), Optional.empty());
         this.s3ServiceInstance = s3ServiceInstance;
+        this.requestState = new RequestContext();
     }
 
     /**
@@ -169,6 +179,13 @@ public class S3VirtualHostFilter implements ContainerRequestFilter {
             return;
         }
 
+        // The Floci control plane is matched before any service routing, so a health probe sent with a
+        // bucket-style Host still reaches it. The cost is that a virtual-hosted request cannot address
+        // an object key under _floci/ or _localstack/; a path-style request still can.
+        if (ControlPlaneNotFoundFilter.isControlPlanePath(path)) {
+            return;
+        }
+
         // A higher-priority Host filter (API Gateway custom domain, CloudFront, Cognito custom
         // domain) may have already routed this request. Use its server-side marker rather than
         // trusting a user-controlled path prefix.
@@ -186,6 +203,7 @@ public class S3VirtualHostFilter implements ContainerRequestFilter {
                 .build();
 
         requestContext.setProperty(ORIGINAL_REQUEST_URI_PROPERTY, uri);
+        requestState.setS3VirtualHostBucket(bucket);
         RequestUriRewrite.apply(requestContext, newUri);
     }
 
@@ -480,7 +498,7 @@ public class S3VirtualHostFilter implements ContainerRequestFilter {
         if (from >= n) {
             return false;
         }
-        String head = labels[from].toLowerCase();
+        String head = DomainNames.asciiLowerCase(labels[from]);
         int i = from + 1;
 
         // Transfer acceleration is global: it names no region, only an optional dualstack.
@@ -580,7 +598,7 @@ public class S3VirtualHostFilter implements ContainerRequestFilter {
     static String bucketBeforeS3Qualifier(String hostname) {
         String[] labels = hostname.split("\\.", -1);
         for (int i = 1; i < labels.length - 1; i++) {
-            String head = labels[i].toLowerCase();
+            String head = DomainNames.asciiLowerCase(labels[i]);
             if ("s3".equals(head) || "s3-fips".equals(head)) {
                 int next = i + 1;
                 if (next < labels.length && DUALSTACK.equalsIgnoreCase(labels[next])) {
@@ -665,6 +683,39 @@ public class S3VirtualHostFilter implements ContainerRequestFilter {
             return true;
         }
         return false;
+    }
+
+    /** The bucket a virtual-hosted {@code host} names, under Floci's own hosts or an AWS S3 one; null if none. */
+    String bucketOf(String host) {
+        return extractBucket(host, baseHostname, serviceHostSuffixes);
+    }
+
+    /**
+     * The virtual-hosted authorities under Floci's own endpoint hosts that this filter routes to {@code bucket}:
+     * {@code <bucket>.<host>}, {@code <bucket>.s3.<host>} and {@code <bucket>.s3.<region>.<host>} for every endpoint
+     * host, each bare and with every port in {@code ports}. These are the hosts a client configured with Floci's
+     * endpoint signs a presigned request for.
+     */
+    Set<String> flociBucketAuthorities(String bucket, String region, Set<Integer> ports) {
+        Set<String> endpointHosts = new LinkedHashSet<>(serviceHostSuffixes);
+        if (baseHostname != null) {
+            endpointHosts.add(baseHostname.toLowerCase(Locale.ROOT));
+        }
+        List<String> qualifiers = region == null ? List.of("", "s3.") : List.of("", "s3.", "s3." + region + ".");
+        Set<String> authorities = new LinkedHashSet<>();
+        for (String endpointHost : endpointHosts) {
+            for (String qualifier : qualifiers) {
+                String host = bucket + "." + qualifier + endpointHost;
+                if (!bucket.equals(extractBucket(host, baseHostname, serviceHostSuffixes))) {
+                    continue;
+                }
+                authorities.add(host);
+                for (Integer port : ports) {
+                    authorities.add(host + ":" + port);
+                }
+            }
+        }
+        return authorities;
     }
 
     /** Extracts the hostname (without scheme or port) from a URL string. */

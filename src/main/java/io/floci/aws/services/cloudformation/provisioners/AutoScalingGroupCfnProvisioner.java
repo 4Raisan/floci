@@ -1,9 +1,8 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.autoscaling.AutoScalingService;
 import io.floci.aws.services.autoscaling.model.AsgOptionalFields;
 import io.floci.aws.services.autoscaling.model.AutoScalingGroup;
@@ -11,20 +10,24 @@ import io.floci.aws.services.autoscaling.model.AvailabilityZoneDistribution;
 import io.floci.aws.services.autoscaling.model.CapacityReservationSpecification;
 import io.floci.aws.services.autoscaling.model.InstanceMaintenancePolicy;
 import io.floci.aws.services.autoscaling.model.LaunchConfiguration;
+import io.floci.aws.services.autoscaling.model.LaunchConfigurationBlockDeviceMapping;
 import io.floci.aws.services.autoscaling.model.MixedInstancesPolicy;
 import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.ec2.model.LaunchTemplateData;
+import io.quarkus.runtime.annotations.RegisterForReflection;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
@@ -48,7 +51,7 @@ public class AutoScalingGroupCfnProvisioner implements CfnResourceProvisioner {
     private static final String LAUNCH_CONFIGURATION = "AWS::AutoScaling::LaunchConfiguration";
 
     private static final Logger LOG = Logger.getLogger(AutoScalingGroupCfnProvisioner.class);
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
     /** The shape AWS::AutoScaling::LaunchConfiguration's resource schema declares for MetadataOptions. */
     private static final String METADATA_OPTIONS =
             CfnPropertyTypes.propertyShape(LAUNCH_CONFIGURATION, "MetadataOptions");
@@ -77,14 +80,41 @@ public class AutoScalingGroupCfnProvisioner implements CfnResourceProvisioner {
     @Override
     public void delete(String resourceType, String physicalId, String region) {
         switch (resourceType) {
-            case LAUNCH_CONFIGURATION -> autoScalingService.deleteLaunchConfiguration(region, physicalId);
-            case GROUP -> autoScalingService.deleteAutoScalingGroup(region, physicalId, true);
+            case LAUNCH_CONFIGURATION -> deleteLaunchConfiguration(region, physicalId);
+            case GROUP -> deleteAutoScalingGroup(region, physicalId);
             default -> throw unsupported(resourceType);
+        }
+    }
+
+    private void deleteAutoScalingGroup(String region, String physicalId) {
+        try {
+            autoScalingService.deleteAutoScalingGroup(region, physicalId, true);
+        } catch (AwsException failure) {
+            if (!"ValidationError".equals(failure.getErrorCode())
+                    || !autoScalingService.describeAutoScalingGroups(region, List.of(physicalId)).isEmpty()) {
+                throw failure;
+            }
+            LOG.debugv("Auto Scaling group {0} is already absent", physicalId);
+        }
+    }
+
+    private void deleteLaunchConfiguration(String region, String physicalId) {
+        try {
+            autoScalingService.deleteLaunchConfiguration(region, physicalId);
+        } catch (AwsException failure) {
+            if (!"ValidationError".equals(failure.getErrorCode())
+                    || !autoScalingService.describeLaunchConfigurations(region, List.of(physicalId)).isEmpty()) {
+                throw failure;
+            }
+            LOG.debugv("Launch configuration {0} is already absent", physicalId);
         }
     }
 
     @Override
     public boolean rollbackUpdate(StackResource resource) {
+        if (ReplacementCleanup.rollback(resource, this::delete)) {
+            return true;
+        }
         if (GROUP.equals(resource.getResourceType())) {
             String rawSnapshot = resource.getAttributes().remove(CfnRollback.ASG_UPDATE_SNAPSHOT_ATTR);
             if (rawSnapshot != null) {
@@ -147,8 +177,10 @@ public class AutoScalingGroupCfnProvisioner implements CfnResourceProvisioner {
     @Override
     public void clearUpdate(StackResource resource) {
         resource.getAttributes().remove(CfnRollback.ASG_UPDATE_SNAPSHOT_ATTR);
+        ReplacementCleanup.clear(resource);
     }
 
+    @RegisterForReflection
     public record AsgSnapshot(
             String region,
             String name,
@@ -184,35 +216,52 @@ public class AutoScalingGroupCfnProvisioner implements CfnResourceProvisioner {
 
     private void provisionLaunchConfiguration(StackResource r, JsonNode props, ProvisionContext ctx) {
         String region = ctx.region();
-        String name = ctx.stablePhysicalName(ctx.resolveOptional(props, "LaunchConfigurationName"),
-                r.getLogicalId(), 255, false);
-
-        // Launch configurations have no update API on real AWS at all (any property change replaces
-        // the resource), so provision() being re-invoked on every UpdateStack means a same-named one
-        // already on file must be left alone rather than re-created (createLaunchConfiguration throws
-        // AlreadyExists).
-        LaunchConfiguration lc = existingEntity(ctx, name, n -> requireLaunchConfiguration(region, n));
-        if (lc == null) {
-            String associatePublicIp = ctx.resolveOptional(props, "AssociatePublicIpAddress");
-            lc = autoScalingService.createLaunchConfiguration(region, name,
-                    ctx.resolveOptional(props, "InstanceId"),
-                    ctx.resolveOptional(props, "ImageId"),
-                    ctx.resolveOptional(props, "InstanceType"),
-                    ctx.resolveOptional(props, "KeyName"),
-                    ctx.resolveStringList(props, "SecurityGroups"),
-                    ctx.resolveOptional(props, "UserData"),
-                    ctx.resolveOptional(props, "IamInstanceProfile"),
-                    // Absent in the template means the subnet default applies, so
-                    // it stays null rather than collapsing to false.
-                    associatePublicIp == null || associatePublicIp.isBlank()
-                            ? null
-                            : Boolean.parseBoolean(associatePublicIp), null, List.of(), metadataOptions(props, ctx));
-            deleteRenamedResource(ctx, name, n -> autoScalingService.deleteLaunchConfiguration(region, n),
-                    "launch configuration");
+        String explicitName = ctx.resolveOptional(props, "LaunchConfigurationName");
+        String name = ctx.stablePhysicalName(explicitName, r.getLogicalId(), 255, false);
+        List<LaunchConfigurationBlockDeviceMapping> mappings = blockDeviceMappings(props, ctx);
+        LaunchTemplateData.MetadataOptions metadata = metadataOptions(props, ctx);
+        LaunchConfiguration prior = existingEntity(ctx, ctx.priorPhysicalId(),
+                n -> requireLaunchConfiguration(region, n));
+        if (ctx.isUpdate()) {
+            ReplacementCleanup.endRollbackRetry(r);
+            if (!ctx.changes(LAUNCH_CONFIGURATION, props).requiresReplacement()
+                    && ctx.reusesPriorEntity(name) && prior != null) {
+                return;
+            }
+            if (explicitName != null && !explicitName.isBlank() && ctx.reusesPriorEntity(name)) {
+                throw CfnExceptions.customNamedReplacement(name);
+            }
+            if (explicitName == null || explicitName.isBlank()) {
+                name = ctx.generatePhysicalName(r.getLogicalId(), 255, false);
+            }
         }
-        // Ref returns the launch configuration name.
+        Map<String, String> before = Map.copyOf(r.getAttributes());
+        String associatePublicIp = ctx.resolveOptional(props, "AssociatePublicIpAddress");
+        LaunchConfiguration lc = autoScalingService.createLaunchConfiguration(region, name,
+                ctx.resolveOptional(props, "InstanceId"), ctx.resolveOptional(props, "ImageId"),
+                ctx.resolveOptional(props, "InstanceType"), ctx.resolveOptional(props, "KeyName"),
+                ctx.resolveStringList(props, "SecurityGroups"), ctx.resolveOptional(props, "UserData"),
+                ctx.resolveOptional(props, "IamInstanceProfile"),
+                associatePublicIp == null || associatePublicIp.isBlank() ? null
+                        : Boolean.parseBoolean(associatePublicIp), null, mappings, metadata);
         r.setPhysicalId(name);
         r.getAttributes().put("Arn", lc.getLaunchConfigurationArn());
+        ReplacementCleanup.record(r, ctx, before);
+    }
+
+    @Override
+    public boolean hasReplacementUpdate(StackResource resource) {
+        return ReplacementCleanup.hasReplacement(resource);
+    }
+
+    @Override
+    public String updateCleanupPhysicalId(StackResource resource) {
+        return ReplacementCleanup.cleanupPhysicalId(resource);
+    }
+
+    @Override
+    public UpdateCleanupResult completeUpdate(StackResource resource) {
+        return ReplacementCleanup.complete(resource, this::delete);
     }
 
     /**
@@ -232,13 +281,56 @@ public class AutoScalingGroupCfnProvisioner implements CfnResourceProvisioner {
             return null;
         }
         LaunchTemplateData.MetadataOptions options = new LaunchTemplateData.MetadataOptions();
-        options.setHttpTokens(blankToNull(node.path("HttpTokens").asText(null)));
-        options.setHttpEndpoint(blankToNull(node.path("HttpEndpoint").asText(null)));
+        options.setHttpTokens(blankToNull(JsonNodes.asText(node.path("HttpTokens"), null)));
+        options.setHttpEndpoint(blankToNull(JsonNodes.asText(node.path("HttpEndpoint"), null)));
         JsonNode hopLimit = node.path("HttpPutResponseHopLimit");
         if (hopLimit.isInt()) {
-            options.setHttpPutResponseHopLimit(hopLimit.intValue());
+            options.setHttpPutResponseHopLimit(JsonNodes.intValue(hopLimit));
         }
         return options;
+    }
+
+    private List<LaunchConfigurationBlockDeviceMapping> blockDeviceMappings(JsonNode props, ProvisionContext ctx) {
+        CfnPropertyTypes.Reader types = new CfnPropertyTypes.Reader(ctx.engine());
+        JsonNode mappings = types.read("BlockDeviceMappings", props.get("BlockDeviceMappings"),
+                CfnPropertyTypes.propertyShape(LAUNCH_CONFIGURATION, "BlockDeviceMappings"));
+        types.finish();
+        List<LaunchConfigurationBlockDeviceMapping> result = new ArrayList<>();
+        if (mappings == null) {
+            return result;
+        }
+        for (JsonNode mapping : mappings) {
+            LaunchConfigurationBlockDeviceMapping value = new LaunchConfigurationBlockDeviceMapping();
+            value.setDeviceName(JsonNodes.asText(mapping.path("DeviceName"), null));
+            value.setVirtualName(JsonNodes.asText(mapping.path("VirtualName"), null));
+            if (mapping.hasNonNull("NoDevice")) {
+                value.setNoDevice(mapping.get("NoDevice").booleanValue(false));
+            }
+            JsonNode ebs = mapping.get("Ebs");
+            if (ebs != null && !ebs.isNull()) {
+                LaunchConfigurationBlockDeviceMapping.Ebs disk = new LaunchConfigurationBlockDeviceMapping.Ebs();
+                disk.setSnapshotId(JsonNodes.asText(ebs.path("SnapshotId"), null));
+                disk.setVolumeType(JsonNodes.asText(ebs.path("VolumeType"), null));
+                if (ebs.hasNonNull("VolumeSize")) {
+                    disk.setVolumeSize(JsonNodes.intValue(ebs.get("VolumeSize")));
+                }
+                if (ebs.hasNonNull("Iops")) {
+                    disk.setIops(JsonNodes.intValue(ebs.get("Iops")));
+                }
+                if (ebs.hasNonNull("Throughput")) {
+                    disk.setThroughput(JsonNodes.intValue(ebs.get("Throughput")));
+                }
+                if (ebs.hasNonNull("Encrypted")) {
+                    disk.setEncrypted(ebs.get("Encrypted").booleanValue(false));
+                }
+                if (ebs.hasNonNull("DeleteOnTermination")) {
+                    disk.setDeleteOnTermination(ebs.get("DeleteOnTermination").booleanValue(false));
+                }
+                value.setEbs(disk);
+            }
+            result.add(value);
+        }
+        return result;
     }
 
     private LaunchConfiguration requireLaunchConfiguration(String region, String name) {
@@ -250,6 +342,8 @@ public class AutoScalingGroupCfnProvisioner implements CfnResourceProvisioner {
     }
 
     private void provisionAutoScalingGroup(StackResource r, JsonNode props, ProvisionContext ctx) {
+        ReplacementCleanup.endRollbackRetry(r);
+        Map<String, String> attributesBefore = new LinkedHashMap<>(r.getAttributes());
         CloudFormationTemplateEngine engine = ctx.engine();
         String region = ctx.region();
         String name = ctx.stablePhysicalName(ctx.resolveOptional(props, "AutoScalingGroupName"),
@@ -283,7 +377,8 @@ public class AutoScalingGroupCfnProvisioner implements CfnResourceProvisioner {
         // reconciled via UpdateAutoScalingGroup instead of re-created (createAutoScalingGroup throws
         // AlreadyExists). TargetGroupARNs/LoadBalancerNames/Tags aren't reconciled here: they need
         // their own attach/detach and tagging APIs that updateAutoScalingGroup doesn't cover.
-        AutoScalingGroup existing = existingEntity(ctx, name, n -> requireAutoScalingGroup(region, n));
+        AutoScalingGroup prior = existingEntity(ctx, ctx.priorPhysicalId(), n -> requireAutoScalingGroup(region, n));
+        AutoScalingGroup existing = ctx.reusesPriorEntity(name) ? prior : null;
         AutoScalingGroup asg;
         if (existing != null) {
             AsgSnapshot snapshot = new AsgSnapshot(
@@ -315,7 +410,7 @@ public class AutoScalingGroupCfnProvisioner implements CfnResourceProvisioner {
             );
             try {
                 r.getAttributes().put(CfnRollback.ASG_UPDATE_SNAPSHOT_ATTR, MAPPER.writeValueAsString(snapshot));
-            } catch (JsonProcessingException e) {
+            } catch (JacksonException e) {
                 LOG.warnv("Could not serialize Auto Scaling group update snapshot for {0}: {1}",
                         r.getLogicalId(), e.getMessage());
             }
@@ -346,8 +441,7 @@ public class AutoScalingGroupCfnProvisioner implements CfnResourceProvisioner {
                 autoScalingService.enableMetricsCollection(region, name, metricsCollection,
                         AutoScalingService.METRICS_GRANULARITY);
             }
-            deleteRenamedResource(ctx, name, n -> autoScalingService.deleteAutoScalingGroup(region, n, true),
-                    "Auto Scaling group");
+            r.getAttributes().remove(CfnRollback.ASG_UPDATE_SNAPSHOT_ATTR);
         }
         // Ref returns the Auto Scaling group name.
         r.setPhysicalId(name);
@@ -356,6 +450,7 @@ public class AutoScalingGroupCfnProvisioner implements CfnResourceProvisioner {
         // read that name, and dropping it would break them for no gain.
         r.getAttributes().put("AutoScalingGroupARN", asg.getAutoScalingGroupArn());
         r.getAttributes().put("Arn", asg.getAutoScalingGroupArn());
+        ReplacementCleanup.record(r, ctx, attributesBefore, prior != null && !ctx.reusesPriorEntity(name));
     }
 
     private void clearUnsetSnapshotMembers(AsgSnapshot snapshot) {
@@ -628,26 +723,6 @@ public class AutoScalingGroupCfnProvisioner implements CfnResourceProvisioner {
             // caller falls back to creating it fresh under the same name.
             LOG.debugv(notFound, "No existing {0} found on file, falling back to create", name);
             return null;
-        }
-    }
-
-    /**
-     * Best-effort cleanup of the previous physical entity after a rename forced a fresh create under
-     * the new name. Failures are logged, not thrown: the new entity was already created, so
-     * surfacing a delete failure here would report the update as failed despite the stack now being
-     * in a usable, if slightly leaky, state.
-     */
-    private void deleteRenamedResource(ProvisionContext ctx, String newName, Consumer<String> delete,
-                                       String resourceKind) {
-        String priorPhysicalId = ctx.priorPhysicalId();
-        if (priorPhysicalId == null || priorPhysicalId.equals(newName)) {
-            return;
-        }
-        try {
-            delete.accept(priorPhysicalId);
-        } catch (RuntimeException e) {
-            LOG.warnv(e, "Failed to delete renamed {0} {1} after replacement by {2}",
-                    resourceKind, priorPhysicalId, newName);
         }
     }
 

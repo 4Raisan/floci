@@ -2,16 +2,22 @@ package io.floci.aws.services.scheduler;
 
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.services.scheduler.model.DeadLetterConfig;
 import io.floci.aws.services.scheduler.model.RetryPolicy;
 import io.floci.aws.services.scheduler.model.Schedule;
 import io.floci.aws.services.scheduler.model.Target;
 import io.floci.aws.services.sqs.SqsService;
 import io.floci.aws.services.sqs.model.MessageAttributeValue;
+import io.floci.aws.testing.ParallelLocks;
+import io.floci.aws.testing.TestTime;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.mockito.ArgumentCaptor;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -20,6 +26,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
+@ResourceLock(value = ParallelLocks.PORTS, mode = ResourceAccessMode.READ)
 class ScheduleDispatcherTest {
 
     private static final String ARN_PREFIX = "arn:aws:scheduler:eu-central-1:000000000000:schedule/default/";
@@ -29,6 +36,7 @@ class ScheduleDispatcherTest {
     private static final String TARGET_INPUT = "{\"hello\":\"world\"}";
     private static final String TARGET_REQUEST = "{\"MessageBody\":\"{\\\"hello\\\":\\\"world\\\"}\",\"QueueUrl\":\"http://localhost:4566/000000000000/test-queue\"}";
 
+    private final TestTime time = TestTime.startingAt(Instant.parse("2026-04-21T09:17:45Z"));
     private SchedulerService schedulerService;
     private ScheduleInvoker invoker;
     private SqsService sqsService;
@@ -40,6 +48,11 @@ class ScheduleDispatcherTest {
         invoker = mock(ScheduleInvoker.class);
         sqsService = mock(SqsService.class);
 
+        dispatcher = new ScheduleDispatcher(schedulerService, invoker, sqsService, config(),
+                new RegionResolver("us-east-1", "000000000000"), time.scheduler(), time.clock());
+    }
+
+    private static EmulatorConfig config() {
         EmulatorConfig.SchedulerServiceConfig schedulerCfg = mock(EmulatorConfig.SchedulerServiceConfig.class);
         when(schedulerCfg.enabled()).thenReturn(true);
         when(schedulerCfg.invocationEnabled()).thenReturn(true);
@@ -49,8 +62,7 @@ class ScheduleDispatcherTest {
         EmulatorConfig config = mock(EmulatorConfig.class);
         when(config.services()).thenReturn(servicesCfg);
         when(config.baseUrl()).thenReturn("http://localhost:4566");
-
-        dispatcher = new ScheduleDispatcher(schedulerService, invoker, sqsService, config);
+        return config;
     }
 
     private Schedule newSchedule(String name, String expression, String state) {
@@ -102,13 +114,73 @@ class ScheduleDispatcherTest {
     }
 
     @Test
-    void firesAtScheduleWhenDue() {
-        Schedule s = newSchedule("at1", "at(2026-04-21T09:17:54)", "ENABLED");
-        when(schedulerService.listAllSchedules()).thenReturn(List.of(s));
+    void dispatchesAtTheFirstTickAfterTheScheduleIsDue() {
+        Schedule schedule = newSchedule("timed", "at(2026-04-21T09:18:00)", "ENABLED");
+        when(schedulerService.listAllSchedules()).thenReturn(List.of(schedule));
+        dispatcher.onStart(null);
 
-        dispatcher.tick(Instant.parse("2026-04-21T09:18:00Z"));
+        time.advance(Duration.ofSeconds(9));
+        verifyNoInteractions(schedulerService);
+        time.advance(Duration.ofSeconds(1));
+        verify(schedulerService).listAllSchedules();
+        verifyNoInteractions(invoker);
 
-        verify(invoker, times(1)).invoke(eq(s), eq(Instant.parse("2026-04-21T09:17:54Z")), any(), anyInt());
+        time.advance(Duration.ofSeconds(9));
+        verify(schedulerService).listAllSchedules();
+        verifyNoInteractions(invoker);
+        time.advance(Duration.ofSeconds(1));
+        verify(schedulerService, times(2)).listAllSchedules();
+        verify(invoker).invoke(eq(schedule), eq(Instant.parse("2026-04-21T09:18:00Z")), anyString(), eq(1));
+    }
+
+    @Test
+    void deliversADueOneTimeScheduleAfterAFailedScan() {
+        Instant scheduledTime = Instant.parse("2026-04-21T09:17:50Z");
+        Schedule schedule = newSchedule("recover", "at(2026-04-21T09:17:50)", "ENABLED");
+        when(schedulerService.listAllSchedules())
+                .thenThrow(new IllegalStateException("schedule store unavailable"))
+                .thenReturn(List.of(schedule));
+        dispatcher.onStart(null);
+
+        time.advance(Duration.ofSeconds(10));
+        verify(schedulerService).listAllSchedules();
+        verifyNoInteractions(invoker);
+
+        time.advance(Duration.ofSeconds(10));
+        verify(invoker).invoke(eq(schedule), eq(scheduledTime), anyString(), eq(1));
+    }
+
+    @Test
+    void resetPausesScansAndClearsPendingRetries() {
+        Schedule schedule = failingSchedule("reset", "at(2026-04-21T09:17:50)", new RetryPolicy(3600, 1));
+        dispatcher.onStart(null);
+        time.advance(Duration.ofSeconds(10));
+        verify(invoker).invoke(eq(schedule), any(), anyString(), eq(1));
+
+        dispatcher.beforeReset();
+        time.advance(Duration.ofSeconds(60));
+        verify(schedulerService).listAllSchedules();
+        dispatcher.clear();
+        dispatcher.afterReset();
+
+        time.advance(Duration.ofSeconds(10));
+        verify(schedulerService, times(2)).listAllSchedules();
+        verify(invoker, never()).invoke(eq(schedule), any(), anyString(), eq(2));
+    }
+
+    @Test
+    void productionConstructorDispatchesADueScheduleOnTick() {
+        Schedule schedule = newSchedule("at1", "at(2026-04-21T09:17:54)", "ENABLED");
+        when(schedulerService.listAllSchedules()).thenReturn(List.of(schedule));
+        ScheduleDispatcher productionDispatcher = new ScheduleDispatcher(schedulerService, invoker, sqsService,
+                config(), new RegionResolver("us-east-1", "000000000000"));
+
+        try {
+            productionDispatcher.tick(Instant.parse("2026-04-21T09:18:00Z"));
+            verify(invoker).invoke(eq(schedule), eq(Instant.parse("2026-04-21T09:17:54Z")), anyString(), eq(1));
+        } finally {
+            productionDispatcher.onStop(null);
+        }
     }
 
     @Test
@@ -131,6 +203,70 @@ class ScheduleDispatcherTest {
         dispatcher.tick(Instant.parse("2026-04-21T09:20:00Z"));
 
         verify(invoker, times(1)).invoke(eq(s), any(), any(), anyInt());
+    }
+
+    // Catches: a restart firing a one-time schedule again, because whether it had fired lived only
+    // in the dispatcher's memory. A new dispatcher stands in for the restarted process.
+    @Test
+    void anAtScheduleStoredAsFiredDoesNotFireAgainAfterARestart() {
+        Schedule s = newSchedule("at1", "at(2026-04-21T09:17:54)", "ENABLED");
+        s.setLastFiredAt(Instant.parse("2026-04-21T09:18:00Z"));
+        when(schedulerService.listAllSchedules()).thenReturn(List.of(s));
+
+        dispatcher.tick(Instant.parse("2026-04-21T10:00:00Z"));
+
+        verify(invoker, never()).invoke(any(), any(), any(), anyInt());
+    }
+
+    @Test
+    void anAtScheduleUpdatedToALaterTimeFiresAgainAtThatTime() {
+        Schedule s = newSchedule("at1", "at(2026-04-21T11:00:00)", "ENABLED");
+        s.setLastFiredAt(Instant.parse("2026-04-21T09:18:00Z"));
+        when(schedulerService.listAllSchedules()).thenReturn(List.of(s));
+
+        dispatcher.tick(Instant.parse("2026-04-21T10:59:50Z"));
+        verify(invoker, never()).invoke(any(), any(), any(), anyInt());
+        dispatcher.tick(Instant.parse("2026-04-21T11:00:00Z"));
+
+        verify(invoker, times(1)).invoke(eq(s), eq(Instant.parse("2026-04-21T11:00:00Z")), any(), anyInt());
+    }
+
+    // Catches: every rate schedule firing an immediate catch-up after a restart, since its next fire
+    // fell back to its creation date when the last fire was forgotten.
+    @Test
+    void aRateScheduleResumesOneIntervalAfterItsStoredLastFire() {
+        Schedule s = newSchedule("r1", "rate(1 hour)", "ENABLED");
+        s.setLastFiredAt(Instant.parse("2026-04-21T12:00:00Z"));
+        when(schedulerService.listAllSchedules()).thenReturn(List.of(s));
+
+        dispatcher.tick(Instant.parse("2026-04-21T12:30:00Z"));
+        verify(invoker, never()).invoke(any(), any(), any(), anyInt());
+        dispatcher.tick(Instant.parse("2026-04-21T13:00:00Z"));
+
+        verify(invoker, times(1)).invoke(eq(s), eq(Instant.parse("2026-04-21T13:00:00Z")), any(), anyInt());
+    }
+
+    @Test
+    void aCronScheduleResumesAtTheNextOccurrenceAfterItsStoredLastFire() {
+        Schedule s = newSchedule("c1", "cron(0 * * * ? *)", "ENABLED");
+        s.setLastFiredAt(Instant.parse("2026-04-21T12:00:05Z"));
+        when(schedulerService.listAllSchedules()).thenReturn(List.of(s));
+
+        dispatcher.tick(Instant.parse("2026-04-21T12:30:00Z"));
+        verify(invoker, never()).invoke(any(), any(), any(), anyInt());
+        dispatcher.tick(Instant.parse("2026-04-21T13:00:00Z"));
+
+        verify(invoker, times(1)).invoke(eq(s), eq(Instant.parse("2026-04-21T13:00:00Z")), any(), anyInt());
+    }
+
+    @Test
+    void aFireIsRecordedInTheStoredSchedule() {
+        Schedule s = newSchedule("at1", "at(2026-04-21T09:17:54)", "ENABLED");
+        when(schedulerService.listAllSchedules()).thenReturn(List.of(s));
+
+        dispatcher.tick(Instant.parse("2026-04-21T09:18:00Z"));
+
+        verify(schedulerService).recordFire(eq(s), any(), eq(Instant.parse("2026-04-21T09:18:00Z")));
     }
 
     @Test

@@ -7,22 +7,22 @@
 Floci supports the CodeArtifact control plane: domains, repositories, resource policies, tags,
 and public upstream (external) connections. Package publish/fetch through the CodeArtifact API
 itself is implemented for the `generic` format only, matching AWS's own restriction that
-`PublishPackageVersion` accepts only `generic`. The `maven`, `npm`, `pypi`, and `nuget` formats are each
-served through their own real package-manager-protocol proxy (`mvn`/Gradle, `npm`/`yarn`/`pnpm`,
-`pip`/`twine`, and `nuget`/`dotnet` publish and resolve all work against the URL
-`GetRepositoryEndpoint` returns); the remaining formats (Ruby, Swift, Cargo) have no real proxy
-behind them yet.
+`PublishPackageVersion` accepts only `generic`. The `maven`, `npm`, `pypi`, `nuget`, and `cargo`
+formats are each served through their own real package-manager-protocol proxy (`mvn`/Gradle,
+`npm`/`yarn`/`pnpm`, `pip`/`twine`, `nuget`/`dotnet`, and `cargo` publish and resolve all work
+against the URL `GetRepositoryEndpoint` returns); the remaining formats (Ruby, Swift) have no real
+proxy behind them yet.
 
 ## Supported Actions
 
 <!-- floci:actions:start -->
 | Action | Description |
 | --- | --- |
-| `CreateDomain` | Creates a domain (max 10 per account per Region), optionally with a KMS encryption key and initial tags. |
+| `CreateDomain` | Creates a domain (max 10 per account per Region), optionally with a KMS encryption key and initial tags, and its root package group `/*`, whose restrictions are all `ALLOW`. |
 | `DeleteDomain` | Deletes a domain; fails with `ConflictException` while it still contains repositories, and with `ResourceNotFoundException` for a missing domain (as AWS does, although the API reference does not list it). |
-| `DescribeDomain` | Returns a domain's full description, including its repository count and the total size of its assets (generic, Maven, npm, pypi, and NuGet; see Known limitations). |
+| `DescribeDomain` | Returns a domain's full description, including its repository count and the total size of its assets (generic, Maven, npm, pypi, NuGet, and Cargo; see Known limitations). |
 | `ListDomains` | Lists domain summaries for the account and Region, paginated. |
-| `GetAuthorizationToken` | Issues a bearer token scoped to a domain, valid for 0 (12 hours) or 900-43200 seconds, required by the `maven`, `npm`, `pypi`, and `nuget` repository endpoints. |
+| `GetAuthorizationToken` | Issues a bearer token scoped to a domain, valid for 0 (12 hours) or 900-43200 seconds, required by the `maven`, `npm`, `pypi`, `nuget`, and `cargo` repository endpoints. |
 | `PutDomainPermissionsPolicy` | Attaches or replaces a domain's resource policy, versioned by `policyRevision`. |
 | `GetDomainPermissionsPolicy` | Returns a domain's current resource policy and revision. |
 | `DeleteDomainPermissionsPolicy` | Removes a domain's resource policy, optionally checked against `policyRevision`. |
@@ -45,6 +45,7 @@ behind them yet.
 | `DescribePackageVersion` | Returns a package version's status, revision, and origin. |
 | `GetPackageVersionAsset` | Downloads one asset from a package version by name, optionally pinned to a specific revision. |
 | `ListPackageVersionAssets` | Lists the assets of a package version, with size and hashes. |
+| `ListPackageVersionDependencies` | Lists a package version's direct dependencies, extracted from that format's own metadata file (the POM for Maven, `package.json` for npm, the wheel/sdist metadata for pypi, the `.nuspec` for NuGet); `npm`, `pypi`, `maven`, and `nuget` only, matching AWS's own restriction for this action (`generic`, `cargo`, `ruby`, and `swift` are all rejected, even though Cargo's own sparse index already carries the data). Maven requires a `namespace` (groupId); pypi and NuGet reject one. A dependency's raw `${property}` placeholder in a Maven version is returned as-is, never resolved; a NuGet dependency declared under more than one `<group targetFramework>` is returned once per group, so the same package id can legitimately appear more than once with a different version. |
 | `ListPackageVersions` | Lists a package's versions with status, revision, and origin, paginated and sorted most recently published first; `defaultDisplayVersion` is `dist-tags.latest` for npm, the most recently published version otherwise. |
 | `ListPackages` | Lists package names across every format in a repository, with each package's origin controls; paginated, optionally filtered by format, namespace prefix, package-name prefix, or publish/upstream restriction. |
 | `GetPackageVersionReadme` | Returns the readme text for a package version; `npm`, `pypi`, and `nuget` only, matching AWS's own restriction for this action. |
@@ -52,8 +53,8 @@ behind them yet.
 | `UpdatePackageVersionsStatus` | Moves one or more versions of a package to `Published`, `Unlisted`, or `Archived`; all-or-nothing per call, with `versionRevisions`/`expectedStatus` as optional preconditions. |
 | `DisposePackageVersions` | Permanently deletes a package version's assets and sets its status to `Disposed`; irreversible, and shares `UpdatePackageVersionsStatus`'s all-or-nothing batch semantics. |
 | `DeletePackageVersions` | Permanently removes one or more versions of a package, real assets included; unlike `DisposePackageVersions`, leaves no trace, the freed coordinates can be freely republished, and it is the one action allowed on an already-`Disposed` version. |
-| `CreatePackageGroup` | Creates a package group from a pattern (its own identifier); every restriction type starts at `INHERIT`. |
-| `DeletePackageGroup` | Deletes a package group; its direct children reparent onto its own parent, recomputed from the remaining groups. |
+| `CreatePackageGroup` | Creates a package group from a pattern (its own identifier); every restriction type starts at `INHERIT`. The root group `/*` exists from the domain's creation, so it cannot be created again. |
+| `DeletePackageGroup` | Deletes a package group; its direct children reparent onto its own parent, recomputed from the remaining groups. The root group `/*` cannot be deleted (`ValidationException`). |
 | `DescribePackageGroup` | Returns a package group's pattern, origin configuration (stored and resolved effective mode per restriction type), and parent. |
 | `UpdatePackageGroup` | Updates a package group's `contactInfo`/`description`; the pattern and restrictions are unchanged. |
 | `UpdatePackageGroupOriginConfiguration` | Sets a package group's per-restriction-type mode and/or edits its `ALLOW_SPECIFIC_REPOSITORIES` allow-list. |
@@ -61,7 +62,7 @@ behind them yet.
 | `ListSubPackageGroups` | Lists a package group's direct children only (not grandchildren), per the hierarchy computed from the domain's current groups. |
 | `ListAllowedRepositoriesForGroup` | Lists the repositories a package group's `ALLOW_SPECIFIC_REPOSITORIES` allow-list names for one restriction type. |
 | `ListAssociatedPackages` | Lists the packages (across every repository in the domain) for which this group is the most specific match; `preview` answers the same question for a pattern that doesn't exist yet. |
-| `GetAssociatedPackageGroup` | Returns the most specific package group matching a package's coordinate, and whether the match is `STRONG` or `WEAK`; `ResourceNotFoundException` if no group's pattern reaches it at all. |
+| `GetAssociatedPackageGroup` | Returns the most specific package group matching a package's coordinate, and whether the match is `STRONG` or `WEAK`; the root group `/*` when no other group's pattern reaches it. |
 | `TagResource` | Adds or updates tags on a domain, repository, or package group ARN. |
 | `UntagResource` | Removes tags by key from a domain, repository, or package group ARN. |
 | `ListTagsForResource` | Lists the tags on a domain, repository, or package group ARN. |
@@ -74,6 +75,11 @@ for optimistic locking on subsequent updates, also matching AWS. Floci enforces 
 and domain quotas: `CreateDomain` caps a single account at 10 domains per Region, and
 `CreateRepository` caps a single domain at 1,000 repositories, both returning
 `ServiceQuotaExceededException` with the offending `resourceId`/`resourceType` once reached.
+
+A package group's ARN holds its pattern percent-encoded with lower-case hex digits, its `/` kept, as
+AWS writes it: the group `/npm/team/*` is `package-group/<domain>/npm/team/%2a`, and a pattern
+ending `$` ends `%24`. `TagResource`, `UntagResource` and `ListTagsForResource` read such an ARN
+back to its pattern.
 
 `AssociateExternalConnection` accepts the same fixed set of AWS-hosted public upstreams
 documented for real CodeArtifact (`public:npmjs`, `public:pypi`, `public:maven-central`, etc.) and
@@ -219,8 +225,16 @@ checks the target repository's own simple index for the exact filename being upl
 filename doesn't exist yet, the upload proceeds, if it exists with byte-identical content the
 upload succeeds without touching pypiserver again (idempotent, so a client's retry after a dropped
 response is never a spurious conflict), and only a name collision with genuinely different content
-gets rejected with 409. One config knob, `FLOCI_SERVICES_CODEARTIFACT_PYPI_IMAGE`, pins the image
-version.
+gets rejected with 409. An upload with a `version` field must name the package and version
+pypiserver reads from its filename, or it gets `400`; one without has nothing tying the form's
+`name` to the file, so the index is read, and the upload's bytes counted, under the package its
+filename names, where pypiserver files it. The
+package Floci reads and checks is the form's last `content` file part,
+the one pypiserver keeps, and pypiserver is handed a `file_upload` of that part alone, with the
+`gpg_signature` part twine sends beside a signed file: no other part of the client's form reaches
+it. A form whose `:action` is not twine's `file_upload` is refused with `400`, in pypiserver's own
+words, since pypiserver would act on it instead (`remove_pkg` removes a version). One config
+knob, `FLOCI_SERVICES_CODEARTIFACT_PYPI_IMAGE`, pins the image version.
 
 ## The nuget repository endpoint
 
@@ -247,7 +261,8 @@ immediately, the same as npm and pypi.
 A `nuget push`/`dotnet nuget push` has no separate `name`/`version` form field the way twine's
 upload does; Floci reads both from the uploaded `.nupkg`'s own embedded `.nuspec` manifest (a
 `.nupkg` is a plain ZIP, parsed with the JDK's own `java.util.zip`, matching the same no-new-
-dependency approach already used elsewhere here). BaGetter's own `AllowPackageOverwrites: false`
+dependency approach already used elsewhere here). Floci reads the push's first file part, as
+nuget.org's own server does, and hands BaGetter a body holding that package alone. BaGetter's own `AllowPackageOverwrites: false`
 default rejects even a byte-identical re-push, so Floci's proxy applies the same idempotent-retry
 check as the pypi proxy: a re-push with content identical to what BaGetter already holds succeeds
 without forwarding anything, and only a genuine content mismatch is rejected with `409`. One
@@ -258,6 +273,91 @@ from a captured record: BaGetter keeps every version's own embedded readme file 
 declared one with `<readme>`) addressable by exact version for as long as that version exists,
 falling back to the nuspec's own `<description>` field when no readme file was embedded, matching
 AWS's documented "the readme file or descriptive text" wording for this action exactly.
+
+## The cargo repository endpoint
+
+`GetRepositoryEndpoint` for `format=cargo` returns `http://localhost:4566/codeartifact/cargo/<domain>/<repository>/`.
+A real `cargo` client reaches it through a `.cargo/config.toml` `[registries.<name>]` block whose
+`index` is `sparse+<that URL>` and whose `credential-provider` runs `aws codeartifact
+get-authorization-token` and feeds the token to Cargo via stdout (or, on Windows,
+`~/.cargo/credentials.toml`), the way [AWS documents configuring Cargo for
+CodeArtifact](https://docs.aws.amazon.com/codeartifact/latest/ug/configure-use-cargo.html). AWS's
+own guide documents only `cargo add`/`cargo build` (resolution) and `cargo publish`/`cargo login`
+against CodeArtifact; this proxy serves exactly that surface and no `yank`/`owner`/search routes,
+since AWS's guide never mentions any of those three for Cargo.
+
+Authentication is a bare `Authorization: <token>` header with no scheme prefix at all, confirmed
+from the Cargo Book's own registry-authentication page (the real `cargo` wire protocol has no
+named HTTP auth scheme, unlike Maven/pypi/nuget's Basic or npm's Bearer); a missing, invalid,
+expired, or wrong-domain token gets a 401 with no `WWW-Authenticate` challenge, since naming a
+scheme real Cargo doesn't send would be misleading.
+
+It is backed by a shared registry server, [Kellnr](https://kellnr.io), the same per-repository
+container pattern as npm/pypi/nuget: each CodeArtifact repository gets its own Kellnr container,
+started lazily on first use and identified internally by a fresh id generated at
+`CreateRepository` time, so a repository deleted and recreated under the same name never inherits
+the previous one's crates. `DeleteRepository` stops and removes that repository's container
+immediately, the same as npm/pypi/nuget. One config knob, `FLOCI_SERVICES_CODEARTIFACT_CARGO_IMAGE`,
+pins the image version.
+
+`GET .../config.json` is authored directly rather than proxied from Kellnr (whose own response
+would self-report its own internal container address): `{"dl":"<endpoint>api/v1/crates",
+"api":"<endpoint>","auth-required":true}`, `<endpoint>` being the exact same value
+`GetRepositoryEndpoint` returns, matching how real CodeArtifact serves Cargo from one combined
+endpoint for index, API, and downloads alike (unlike crates.io's own split between an index host
+and an API host). The sparse HTTP registry index itself (RFC 2789: one newline-delimited-JSON file
+per crate, bucketed by name length/prefix exactly as real crates.io buckets it) is proxied from
+Kellnr close to verbatim, real `deps`/`cksum`/`features` fields included. A real `cargo publish`
+(`PUT api/v1/crates/new`) forwards the client's own real binary wire body (the 4-byte
+length-prefixed metadata, then the 4-byte length-prefixed `.crate` file, confirmed from the Cargo
+Book's own spec text) to Kellnr verbatim, dependency list included, through the same
+`publish:BLOCK` origin-configuration gate and Archived/Disposed-version gate every other
+container-backed format already uses; `GET .../api/v1/crates/{name}/{version}/download` streams
+the real `.crate` back, blocked (404) for an Archived/Disposed version the same way.
+
+Unlike every other format's publish, a `cargo publish` of an already-existing name/version is
+**rejected outright, even when the content is byte-identical**, not treated as an idempotent
+no-op the way Maven/pypi/nuget's publish paths are. This matches real Cargo: the Cargo Book's own
+documented rule is that "a publish is generally permanent. The version can never be overwritten,"
+confirmed live against Kellnr, which answers such a republish with a real `400` carrying the Cargo
+Book's own documented error shape (`{"errors":[{"detail":"..."}]}`); this proxy forwards that
+status and body to the client verbatim rather than reinterpreting it.
+
+## IAM enforcement
+
+With `FLOCI_SERVICES_IAM_ENFORCEMENT_ENABLED=true`, `GetAuthorizationToken` needs `sts:GetServiceBearerToken` beside
+`codeartifact:GetAuthorizationToken`, as the user guide says: "Both the sts:GetServiceBearerToken and the
+codeartifact:GetAuthorizationToken permissions are required to call the CodeArtifact GetAuthorizationToken API". The
+STS action is checked on `*`, so a domain policy granting it has no effect, as the guide says it has none. The check
+carries `sts:AWSServiceName` as `codeartifact.amazonaws.com`, the value the guide's example policies and AWS's managed
+policies grant the action under, and `sts:DurationSeconds` as the `duration` the request asks for, so a policy limiting
+the lifetime of a token refuses a longer one. A request asking for no duration carries no `sts:DurationSeconds`.
+
+A token stands for the caller it was issued to. Each read a package manager makes with it, on the `maven`, `npm`,
+`pypi`, `nuget`, and `cargo` endpoints, needs `codeartifact:ReadFromRepository` on the repository, as the user guide's
+permissions reference says: "Required to read from a repository using a package manager client". The read is decided
+on the policies IAM holds for that caller when the read is made, beside the repository's and the domain's own
+policies and the account's service control policies, so a token is revoked the way the guide says: "you must modify
+the user's policy to deny access, or delete the IAM user". A token issued in a role session goes on being decided on
+the role's policies and the session's own policy after the session ends. A read the caller is not allowed gets a 403
+carrying the access denied message; a missing, invalid, expired, or wrong-domain token still gets its 401 first.
+
+A publish needs `codeartifact:PublishPackageVersion` on the package, as the user guide's page on repository policies
+says: "The resource used with this action must be a package". A Maven publish also needs
+`codeartifact:PutPackageMetadata` on the package, and a NuGet publish `codeartifact:ReadFromRepository` on the
+repository, as the same page says: "To grant permission to publish Maven and NuGet package versions, add the following
+permissions in addition to codeartifact:PublishPackageVersion". Adding or removing an npm dist-tag needs
+`codeartifact:PutPackageMetadata` on the package, which the permissions reference says is "Required to ... add or
+remove npm tags from npm package versions". The package is named by its ARN, its namespace empty for one with none
+(`package/<domain>/<repository>/npm//left-pad`) and its name as CodeArtifact normalizes it. An npm request is checked
+on the package Verdaccio files it under, so `/%40scope/name` and `/@scope/name/-rev/<revision>` are publishes of
+`@scope/name` too. A Maven `maven-metadata.xml` under a directory ending in `-SNAPSHOT` is one file that is either a
+snapshot's version metadata or the metadata of an artifact whose name ends in `-SNAPSHOT`, so the caller of either
+package may write it. A Maven or npm publish is checked before the repository is looked up; a pip, NuGet, or Cargo
+publish names its package only in its body, so it is checked once the body is read, before the package's origin
+configuration. `npm deprecate` is checked as a publish, as it is the same request, and so is removing one version,
+which rewrites the package with a request that can also publish. Unpublishing a whole package or removing a tarball, a
+`DELETE` the user guide says npm's client cannot make to CodeArtifact, is not checked.
 
 ## AWS-compatible failures
 
@@ -281,17 +381,30 @@ state.
 - **`DeleteRepository` does not check whether other repositories still reference it as an
   upstream.** Deleting a repository leaves any repository that named it as an upstream pointing at
   one that no longer exists.
-- **Cross-account `domainOwner` addressing has no authorization check.** Passing a `domainOwner`
-  that is not the caller's own account looks up that account's domain/repository with no
-  trust-policy or permissions-policy enforcement, consistent with Floci's IAM enforcement being
-  opt-in elsewhere, but worth knowing if you rely on domain-sharing semantics.
-- **The native per-format download routes don't consult a container-backed version's status
-  override.** `GetPackageVersionAsset` correctly blocks an Archived/Disposed version, but a plain
-  `mvn`/`npm install`/`pip install`/`nuget` fetch against the Maven GAV, npm tarball, pypi
-  filename, or nuget content route proxies straight to the sidecar and never checks it, so that
-  same version's bytes are still fetchable through those routes.
-- **A container-backed (`maven`/`npm`/`pypi`/`nuget`) version's status override does not survive a
-  Floci restart.** It's kept in memory only, for the same reason the byte-count and readme
+- **Cross-account `domainOwner` addressing needs the owner's grant.** Passing a `domainOwner`
+  that is not the caller's own account looks up that account's domain/repository. Under IAM
+  enforcement the request is checked on the resource in that account, as AWS checks it: the
+  caller's own policy and the owner's domain or repository policy must both allow it (either
+  policy may, for a repository or a package in it).
+- **A container-backed version's status reaches the native download routes, the npm packument and
+  the PyPI Simple index, but not the other version lists package managers read.** Every native
+  download route (the Maven GAV, the npm tarball, the PyPI filename, the NuGet content and the Cargo
+  download route) calls the same `requireContainerBackedVersionDownloadable` check
+  `GetPackageVersionAsset` uses, and answers `404` for an Archived or Disposed version. An npm
+  packument (`GET .../{package}`) leaves an Unlisted, Archived or Disposed version out of its
+  `versions` map, the list `npm view <package> versions` prints; its `dist-tags` and `time` still
+  name it, as AWS documents only the version list. A `?write=true` read, the one `npm unpublish` and
+  `npm deprecate` build their delete or revision from, still lists every version, so neither drops a
+  hidden one. The PyPI Simple index (`GET .../simple/{package}/`) leaves out every file of such a
+  version, pypiserver's own and those merged from an external connection or upstream. A version an
+  upstream repository has given such a status still shows in a downstream repository's merged
+  packument or index. The other lists (a `maven-metadata.xml`, NuGet's version index and Cargo's
+  sparse index) still name an Unlisted or Archived version, where AWS leaves both out of "the list
+  of versions returned to package managers". For Cargo's sparse index a real `cargo` client keeps a
+  yanked version listed with a `yanked` flag rather than removing it, and mapping Floci's status
+  onto that field is a design decision not yet made.
+- **A container-backed (`maven`/`npm`/`pypi`/`nuget`/`cargo`) version's status override does not
+  survive a Floci restart.** It's kept in memory only, for the same reason the byte-count and readme
   bookkeeping those formats already need are: the sidecar content it describes doesn't survive a
   restart either (no volume attached, removed on shutdown), so persisting the override alone would
   leave it answering for a version that, after a restart, no longer exists anywhere real. A
@@ -300,13 +413,19 @@ state.
   all once the sidecar itself restarts empty). `generic`'s status has no such gap: it's stored
   directly on the version's own persisted record.
 - **`CopyPackageVersions` has no full cross-call rollback on a mid-copy sidecar failure.**
-  (`generic`, `maven`, `npm`, `pypi`, and `nuget` are all supported — matching real AWS, which
-  places no `format` restriction on this action at all, unlike `PublishPackageVersion`'s own
+  (`generic`, `maven`, `npm`, `pypi`, `nuget`, and `cargo` are all supported — matching real AWS,
+  which places no `format` restriction on this action at all, unlike `PublishPackageVersion`'s own
   restriction to `generic`; `generic` copies through its own `packageVersions` record, while
-  `maven`, `npm`, `pypi`, and `nuget` each bridge straight to their own sidecar's real wire
-  protocol — `mvn deploy`, `npm publish`, `twine upload`, and `nuget push` respectively, confirmed
-  against a live container for each — since none of the four keeps a `packageVersions` record
-  this action could otherwise read from or write to.) A container-backed copy retains byte-for-byte
+  `maven`, `npm`, `pypi`, `nuget`, and `cargo` each bridge straight to their own sidecar's storage,
+  since none of the five keeps a `packageVersions` record this action could otherwise read from or
+  write to. Maven, npm, pypi, and nuget bridge through their sidecar's real wire protocol — `mvn
+  deploy`, `npm publish`, `twine upload`, and `nuget push` respectively, confirmed against a live
+  container for each. `cargo` is the one exception: there is no real client request to replay for
+  a copy, so this bridges through `KellnrSidecarClient`'s own asset-store path instead, which
+  synthesizes fresh, dependency-free metadata rather than forwarding a real client's own `deps`
+  list, since there is no real client involved to have sent one; a copied crate's sparse-index
+  entry therefore always reports an empty dependency list, unlike one reached through a real
+  `cargo publish`.) A container-backed copy retains byte-for-byte
   source assets, and a best-effort compensating cleanup restores or removes whatever one version's
   own write touched if a later step in that same version fails, preserving the original error, but
   a sidecar outage mid-cleanup can still leave a version in an inconsistent state, the same
@@ -338,9 +457,10 @@ state.
   committed shape to split safely, a real design task rather than a mechanical move. A single
   call copying many large versions can therefore hold up every other CodeArtifact request for as
   long as that whole batch takes, not just slow down the one call itself.
-- **The 5 GB asset size quota is a real streaming limit for `generic`, Maven, pypi, and nuget,
-  with two exceptions.** Every upload and download path (direct publish, the native Maven/pypi/
-  nuget proxies, `GetPackageVersionAsset`, and `CopyPackageVersions`) stages an asset to disk and
+- **The 5 GB asset size quota is a real streaming limit for `generic`, Maven, pypi, nuget, and
+  cargo, with two exceptions.** Every upload and download path (direct publish, the native
+  Maven/pypi/nuget/cargo proxies, `GetPackageVersionAsset`, and `CopyPackageVersions`) stages an
+  asset to disk and
   streams it rather than holding it as one JVM array, so none of them are bound by the ~2 GiB
   `byte[]` limit that would otherwise sit well under AWS's own 5 GB quota. Two things still cap a
   real upload below that:
@@ -353,8 +473,8 @@ state.
     publish fails with an uncaught `OutOfMemoryError` rather than a clean rejection. Unlike S3,
     CodeArtifact has no per-service storage-mode override (`FLOCI_STORAGE_SERVICES_S3_MODE`'s own
     equivalent does not exist here): set the global `FLOCI_STORAGE_MODE=persistent` (or `hybrid`/
-    `wal`) to lift this. Maven, npm, pypi, and nuget assets are unaffected either way, since their
-    real bytes always live in their own sidecar container, never in this map.
+    `wal`) to lift this. Maven, npm, pypi, nuget, and cargo assets are unaffected either way, since
+    their real bytes always live in their own sidecar container, never in this map.
   - **npm has its own, separate, much lower ceiling that no Floci-side configuration changes:**
     real npm's publish protocol embeds the whole tarball as one base64 string inside a JSON
     document, and Verdaccio (the sidecar behind this proxy) converts the whole received body to a
@@ -363,17 +483,19 @@ state.
     string length and crashes the Verdaccio process outright with an uncaught `RangeError: Invalid
     string length`, not a clean rejection either. This is a limitation of real npm's own wire
     protocol as Verdaccio implements it, not something this emulator's own code can stream around.
-- **Maven artifacts, npm packages, pypi packages, and NuGet packages do not survive a Floci
-  restart, even under persistent storage.** The Reposilite instance and every per-repository
-  Verdaccio, pypiserver, and BaGetter container have no volume attached and are removed on shutdown
-  along with everything published to them. CodeArtifact repository/domain metadata (including each format's stored sidecar container
+- **Maven artifacts, npm packages, pypi packages, NuGet packages, and cargo crates do not survive a
+  Floci restart, even under persistent storage.** The Reposilite instance and every per-repository
+  Verdaccio, pypiserver, BaGetter, and Kellnr container have no volume attached and are removed on
+  shutdown along with everything published to them. CodeArtifact repository/domain metadata (including each format's stored sidecar container
   id) survives a restart the same way any other Floci state does under persistent storage mode; the
   artifacts and packages themselves do not, so the first request after a restart re-provisions
   empty storage and returns 404 for anything published before the restart.
-- **`GetAuthorizationToken` tokens are not revocable and are not tied to any IAM identity.** Real
-  CodeArtifact tokens are scoped to the calling principal's permissions; Floci's are scoped only to
-  the domain named in the request; anyone who obtains one keeps the same domain-scoped access for
-  its full lifetime.
+- **`GetAuthorizationToken` tokens are tied to the caller's permissions only under IAM
+  enforcement.** Real CodeArtifact checks every request a token makes against the calling
+  principal's permissions. Floci checks a package manager's reads, publishes, and npm dist-tag
+  changes that way under IAM enforcement (see [IAM enforcement](#iam-enforcement)), but not an npm
+  unpublish of a whole package or a tarball, and with enforcement off a token is scoped only to the domain named in the request,
+  so anyone who obtains one keeps the same domain-scoped access for its full lifetime.
 - **The Maven, npm, pypi, and nuget sidecar containers have no authentication of their own, and
   anything else sharing their Docker network can reach them directly on their container port.**
   Real CodeArtifact's token check happens once, at Floci's own proxy layer
@@ -385,10 +507,31 @@ state.
   example a Lambda, Batch, or ECS workload container) from reaching the sidecar on its
   container-internal address, bypassing the proxy's token check entirely. Closing this for real
   would mean isolating each sidecar on its own Docker network reachable only from Floci's own
-  process, a change that would need to apply uniformly across all four sidecar-backed formats, not
-  a one-off fix to any single proxy.
-- **Every native endpoint's own external connections and repository-to-repository upstreams both
-  resolve, for all four formats.** On real CodeArtifact, a repository with another repository
+  process, a change that would need to apply uniformly across all five sidecar-backed formats, not
+  a one-off fix to any single proxy. Kellnr (cargo's own sidecar) is the one partial exception:
+  confirmed live, it always demands a valid token for its own publish endpoint regardless of its
+  `KELLNR_REGISTRY__AUTH_REQUIRED` setting, so reaching it directly on the Docker network still
+  doesn't permit a publish without also obtaining the internal token Floci mints and caches for it;
+  that token is never the real CodeArtifact token, but it is still a second, real barrier the other
+  four sidecars don't have. That barrier only holds because the admin account behind it is never
+  left at Kellnr's own shipped `admin`/`admin` default (which every Kellnr deployment shares
+  publicly): a fresh, random password is minted per container at creation
+  (`KELLNR_SETUP__ADMIN_PWD`, confirmed live to override that default) and read fresh on every
+  admin login rather than cached, so it also stays correct across a container silently restarted
+  under the same repository id.
+- **Every native endpoint's own external connections, and now its own repository-to-repository
+  upstream chain too, resolve for Maven, npm, pypi, nuget, and cargo** (cargo's external
+  connection is `public:crates-io`, against the real `index.crates.io`/`static.crates.io`). A real
+  `cargo build`/`cargo add` needs more than a plain on-demand fetch to work at all: its own sparse
+  index for one crate name is a single file covering every version, so a cache miss on the
+  download route alone would leave an upstream-only version invisible to its resolver. The native
+  cargo endpoint's own sparse-index route merges in real version lines not already known locally,
+  from both its external connection and its own upstream repository chain (read-only, nothing
+  retained until a real download actually happens), the one thing none of the other four formats'
+  own importers need, since their own clients can always ask for one already-known version
+  directly. `cargo` is otherwise still a container-backed format like the other four
+  (`DescribePackageVersion`, `ListPackages`, `DeletePackage`, `CopyPackageVersions`, and byte
+  accounting all already work for it the same way). On real CodeArtifact, a repository with another repository
   configured as an upstream (`UpdateRepository`'s `upstreams`) or with an
   `AssociateExternalConnection` to a public repository serves packages from those sources too, not
   just its own; a repository has one or the other, never both. Floci's Maven endpoint does this
@@ -417,21 +560,30 @@ state.
   task so a popular package's first install doesn't risk outlasting a real `pip`/`twine` client's
   own default read timeout.
 
-  A repository-to-repository upstream chain resolves the same way, for all four formats, reusing
-  the exact claim/fence/origin-tracking machinery above: a GET/HEAD/tarball-download/packument
-  miss searches the repository's own `upstreams`, transitively (an upstream's own upstreams are
-  searched too, breadth-first, matching AWS's documented priority order) and not just its direct
-  list, for the first repository with a usable copy. Two real differences from the
-  external-connection case: an Archived or Disposed version *at the resolved upstream repository
-  itself* is skipped, the walk continuing to the next candidate, since a same-domain upstream has
-  a real CodeArtifact-shaped status to check that a public registry never does; and each candidate
-  is checked only for what it already has retained, not what it could itself still pull from its
-  own configured external connection (AWS documents a downstream request chaining through an
-  upstream's own external connection too, so a version a candidate upstream hasn't fetched yet
-  from its own `public:*` connection stays a miss here, even though AWS would resolve it). Since a
-  same-domain upstream read never leaves this process, pypi's own version here needs none of the
-  real external connection's PEP 691 sha256 re-verification or background-thread split: every
-  asset of the resolved version is imported synchronously, in one pass.
+  A repository-to-repository upstream chain resolves the same way, for all five formats, reusing
+  the exact claim/fence/origin-tracking machinery above: a GET/HEAD/tarball-download/packument/
+  sparse-index miss searches the repository's own `upstreams`, transitively, for the first
+  repository with a usable copy. The order is AWS's documented priority order: depth-first, in each repository's
+  listed order, an upstream's own upstreams searched before the next one, so `my_repo` with
+  upstreams `A` and `B`, `A` with `C` and `D` and `D` with `E` is searched `A, C, D, E, B`. An
+  Archived or Disposed version *at the resolved upstream repository itself* is skipped, the walk
+  continuing to the next candidate, since a same-domain upstream has a real CodeArtifact-shaped
+  status to check that a public registry never does. A version no upstream holds is fetched
+  through an upstream's own external connection, the first in that same order that has one, and
+  retained both there and in the repository the request was made to, as AWS documents for a
+  downstream request chaining through an upstream's `public:*` connection; a packument, Simple
+  index, `maven-metadata.xml`, or cargo sparse-index read through such an upstream offers what its
+  connection has too (cargo's own sparse-index merge walks every reachable upstream in that same
+  priority order rather than stopping at the first one with anything to offer, since it is merging
+  real version lines across however many hops the chain has, not resolving a single target the way
+  the other four formats' own one-shot reads do).
+  A retained version's `origin.domainEntryPoint` names where it entered the domain: the external
+  connection it was fetched through, `EXTERNAL`, or the repository it was published to, however
+  many upstreams it was retained through. Since the copy from a same-domain upstream never leaves
+  this process (a fetch through an upstream's connection is that connection's own import), pypi's
+  and cargo's own copy here need none of the real external connection's PEP 691/cargo-index-cksum
+  re-verification or (pypi's own) background-thread split: every asset of the resolved version is
+  copied synchronously, in one pass.
 - **Maven external-connection retention is the one place this emulator makes a real outbound
   call to the public internet**, rather than only ever talking to a container it started itself.
   An offline environment, or a real outage of the public repository being connected to, means a
@@ -451,18 +603,18 @@ state.
   requires clients to accept HTML as a fallback and pip/uv both do, but it is a real gap against
   AWS's documented surface, not just a quirk of the sidecar.
 - **`DescribePackageVersion` reports only format/namespace/packageName/version/revision/status/origin
-  for Maven, npm, pypi, and nuget, same as it does for generic.** Real CodeArtifact's `PackageVersionDescription`
+  for Maven, npm, pypi, nuget, and cargo, same as it does for generic.** Real CodeArtifact's `PackageVersionDescription`
   can also carry `displayName`, `summary`, `homePage`, `sourceCodeRepository`, `licenses`, and
   `publishedTime`, extracted from the package's own metadata; none of those are populated for any
-  format today, container-backed or generic. For all four, the version's existence is
+  format today, container-backed or generic. For all five, the version's existence is
   confirmed directly against its sidecar (`RepositorySidecarManager.packageVersionExists`) rather
   than through the generic-format-only `packageVersions` record `GetPackageVersionAsset`'s own
   bridge also moved past, and the revision is synthesized the same deterministic way
   `GetPackageVersionAsset`'s bridge already does, so describing a version and then fetching one of
   its assets see the same revision. Every sidecar-backed version reports `Published`: none of
-  these four formats' native publish paths (`mvn deploy`, `npm publish`, `twine upload`, `nuget
-  push`) can leave a version in any other status the way a generic publish deliberately can with
-  `unfinished=true`.
+  these five formats' native publish paths (`mvn deploy`, `npm publish`, `twine upload`, `nuget
+  push`, `cargo publish`) can leave a version in any other status the way a generic publish
+  deliberately can with `unfinished=true`.
 - **The nuget repository endpoint advertises no `RegistrationsBaseUrl` or `SearchQueryService`
   resource.** `nuget install`/`dotnet add package`/`dotnet restore` resolve a package's versions
   and dependencies from `PackageBaseAddress` alone (each version's own `.nuspec`, fetched directly,
@@ -473,38 +625,51 @@ state.
 - **`DescribePackage`'s origin controls default to `publish: ALLOW`/`upstream: BLOCK`** (the
   default for a package whose first version was published directly) **until a caller sets them
   explicitly with `PutPackageOriginConfiguration`, or until the package's first version is
-  retained from a Maven external connection, which instead defaults it to `publish: BLOCK`/
-  `upstream: ALLOW`**, matching AWS's own documented "ingested from a public source" default. For
-  Maven, npm, pypi, and nuget, `DescribePackage` asks the
+  retained from an external connection, which instead defaults it to `publish: BLOCK`/
+  `upstream: ALLOW`**, matching AWS's own documented "ingested from a public source" default
+  (the same default now applies to a cargo crate retained from `public:crates-io`, since
+  `ensureRetainedPackageOriginDefaultIfCurrentRepository` is already fully format-agnostic). For
+  Maven, npm, pypi, nuget, and cargo, `DescribePackage` asks the
   repository's sidecar whether the package exists, which starts that sidecar if it is not already
   running; a package that exists only because `PutPackageOriginConfiguration` created it (no
   versions yet) is found without touching any sidecar.
-- **`PutPackageOriginConfiguration`'s `publish: BLOCK` is only enforced for the `generic`
-  format.** `PublishPackageVersion`, the one path it actually gates, accepts only `generic` to
-  begin with; Maven, npm, pypi, and nuget publishes go through their own native wire protocol (`mvn
-  deploy`, `npm publish`, `twine upload`, `nuget push`) directly against the repository endpoint,
-  which does not yet check this setting. `upstream` is stored and reported faithfully for every
+- **`PutPackageOriginConfiguration`'s `publish: BLOCK` is enforced for every format.**
+  `PublishPackageVersion` is the direct-publish path for `generic`; Maven, npm, pypi, nuget, and
+  cargo each check the same `requireContainerBackedPackagePublishAllowed` gate from their own
+  native wire protocol (`mvn deploy`, `npm publish`, `twine upload`, `nuget push`, `cargo publish`)
+  directly against the repository endpoint. An npm write is checked on the package Verdaccio files
+  it under, on every route Verdaccio stores a publish from: a package document at the package's
+  path or at its revision, and a tarball sent on its own. Only a document that attaches a tarball
+  publishes a version. A document that attaches none (`npm deprecate`, or removing a version) and
+  a tarball sent on its own skip the Archived and Disposed check, the byte count, and the readme
+  capture, and leave every version's status as it was; under IAM enforcement they still need
+  `codeartifact:PublishPackageVersion`, as a publish does. Only a document at the package's path
+  is answered as a byte-identical republish: at its revision, Verdaccio rewrites the package as
+  the document says. `upstream` is stored and reported faithfully for every
   format, and gates every format's own external-connection retention and repository-to-repository
-  upstream retention (both resolve for Maven, npm, pypi, and nuget; see above). `CopyPackageVersions`
+  upstream retention, both of which now resolve for cargo too, alongside Maven, npm, pypi, and
+  nuget (see above).
+  `CopyPackageVersions`
   deliberately does not check `publish: BLOCK`/`upstream: BLOCK` either, for any format, including
   its own `includeFromUpstream` search: the User Guide's own definition of both controls scopes
   them to direct publish/retention "using package managers or similar tools," a mechanism Copy is
   not.
 - **`DescribeDomain`'s `assetSizeBytes` only counts what was published after this field started
   being computed.** Generic-format bytes are summed live from the still-existing
-  `PublishPackageVersion` records, so they're always current. Maven, npm, pypi, and nuget have no
-  such record to sum (the same absent generic-format record `DescribePackageVersion`'s own bridge works
-  around by asking the sidecar directly instead), so each proxy reports its own successfully-written
-  byte count directly; a package published through one of those four formats
+  `PublishPackageVersion` records, so they're always current. Maven, npm, pypi, nuget, and cargo
+  have no such record to sum (the same absent generic-format record `DescribePackageVersion`'s own
+  bridge works around by asking the sidecar directly instead), so each proxy reports its own
+  successfully-written byte count directly; a package published through one of those five formats
   before this accounting existed was never reported and is not retroactively counted. A genuine
-  conflict or an idempotent no-op retry (any of the four formats' own duplicate-publish protection)
-  correctly adds nothing either way. Both `DeleteRepository` and `DeletePackage` clean
+  conflict or an idempotent no-op retry (any of the four byte-identical-retry formats' own
+  duplicate-publish protection; cargo's own publish rejects any republish outright instead, see
+  above) correctly adds nothing either way. Both `DeleteRepository` and `DeletePackage` clean
   up every format's own records and byte counts (and, for `DeleteRepository`, the per-version
   asset content underneath them), so a repository or package recreated under the same name never
-  inherits a predecessor's bytes. Maven/npm/pypi/nuget byte counts live only in memory, the same as the
-  sidecar content they describe (see the restart limitation below), not through `StorageFactory`
-  like every durable store here: the content these bytes count does not survive a restart either,
-  so neither does the count.
+  inherits a predecessor's bytes. Maven/npm/pypi/nuget/cargo byte counts live only in memory, the
+  same as the sidecar content they describe (see the restart limitation below), not through
+  `StorageFactory` like every durable store here: the content these bytes count does not survive a
+  restart either, so neither does the count.
 - **A whole-package `npm unpublish` is accounted for; unpublishing a single version of a
   multi-version package is not.** The pinned Verdaccio image is configured to honor `npm
   unpublish` natively (`unpublish: $all`), bypassing `DeletePackage` entirely; the npm data plane
@@ -523,9 +688,13 @@ state.
 - **Package groups enforce `PUBLISH`, `EXTERNAL_UPSTREAM`, and `INTERNAL_UPSTREAM`.** `PUBLISH` is
   wired into the one package-level origin check every direct-publish path already shares
   (`PublishPackageVersion`'s own `generic`-format path and every native proxy controller's own
-  publish guard, `mvn deploy`/`npm publish`/`twine upload`/`nuget push` alike); every
-  format's external-connection retention (Maven, npm, pypi, NuGet) is wired to the resolved
-  `EXTERNAL_UPSTREAM` mode; and every format's repository-to-repository upstream retention
+  publish guard, `mvn deploy`/`npm publish`/`twine upload`/`nuget push`/`cargo publish` alike);
+  `EXTERNAL_UPSTREAM` and `INTERNAL_UPSTREAM` only apply where a format has retention to gate in
+  the first place; cargo's own external-connection and repository-to-repository retention are both
+  gated the same way the other four formats' already are (`isUpstreamRetentionBlocked`'s own check
+  is fully format-agnostic). Every
+  format's external-connection retention (Maven, npm, pypi, NuGet, and now cargo) is wired to the
+  resolved `EXTERNAL_UPSTREAM` mode; and every format's repository-to-repository upstream retention
   (`UpdateRepository`'s `upstreams`) is wired to the resolved `INTERNAL_UPSTREAM` mode the same
   way. All three follow the "`BLOCK` always wins over `ALLOW`" interaction between a package's own
   origin configuration and its associated group's, and all three block a weak pattern match
@@ -552,3 +721,4 @@ See the [CodeArtifact API Reference](https://docs.aws.amazon.com/codeartifact/la
 | `FLOCI_SERVICES_CODEARTIFACT_NPM_IMAGE` | `verdaccio/verdaccio:6.10.4` | Verdaccio image used to serve the `npm` format |
 | `FLOCI_SERVICES_CODEARTIFACT_PYPI_IMAGE` | `pypiserver/pypiserver:v2.4.2` | pypiserver image used to serve the `pypi` format |
 | `FLOCI_SERVICES_CODEARTIFACT_NUGET_IMAGE` | `bagetter/bagetter:1.6.5` | BaGetter image used to serve the `nuget` format |
+| `FLOCI_SERVICES_CODEARTIFACT_CARGO_IMAGE` | `ghcr.io/kellnr/kellnr:5.14.1` | Kellnr image used to serve the `cargo` format |

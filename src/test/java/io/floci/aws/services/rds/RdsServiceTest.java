@@ -1,24 +1,30 @@
 package io.floci.aws.services.rds;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.ContainerTeardown;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
+import io.floci.aws.core.common.Resettable;
+import io.floci.aws.core.common.auth.IamAuthTokenAuthorizer;
 import io.floci.aws.core.common.docker.ContainerLiveness;
 import io.floci.aws.core.common.docker.CurrentContainerNetworkResolver;
 import io.floci.aws.core.common.docker.DockerHostResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.InMemoryStorage;
-import io.floci.aws.core.storage.PersistentStorage;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
-import io.floci.aws.core.storage.WalStorage;
+import io.floci.aws.lifecycle.EmulatorInfoController;
+import io.floci.aws.services.dsql.DsqlPrincipals;
+import io.floci.aws.services.dsql.dataplane.DsqlDatabases;
+import io.floci.aws.services.dsql.dataplane.DsqlEndpoint;
+import io.floci.aws.services.dsql.dataplane.DsqlTlsCertificates;
+import io.floci.aws.services.dsql.model.DsqlCluster;
 import io.floci.aws.services.ec2.Ec2Service;
 import io.floci.aws.services.ec2.model.SecurityGroup;
 import io.floci.aws.services.ec2.model.Subnet;
 import io.floci.aws.services.ec2.model.Vpc;
 import io.floci.aws.services.ec2.model.VpcIpv6CidrBlockAssociation;
+import io.floci.aws.services.eventbridge.EventBridgeService;
+import io.floci.aws.services.iam.IamService;
 import io.floci.aws.services.kms.KmsService;
 import io.floci.aws.services.kms.model.KmsKey;
 import io.floci.aws.services.rds.container.AutoPauseListener;
@@ -26,6 +32,7 @@ import io.floci.aws.services.rds.container.RdsBackendGate;
 import io.floci.aws.services.rds.container.RdsContainerHandle;
 import io.floci.aws.services.rds.container.RdsContainerManager;
 import io.floci.aws.services.rds.export.SnapshotExportSource;
+import io.floci.aws.services.rds.model.BlueGreenDeployment;
 import io.floci.aws.services.rds.model.DatabaseEngine;
 import io.floci.aws.services.rds.model.DbCluster;
 import io.floci.aws.services.rds.model.DbClusterEndpoint;
@@ -52,33 +59,49 @@ import io.floci.aws.services.rds.model.PointInTimeRestoreRequest;
 import io.floci.aws.services.rds.model.RdsEvent;
 import io.floci.aws.services.rds.model.ReadReplicaRequest;
 import io.floci.aws.services.rds.proxy.RdsAuthProxy;
+import io.floci.aws.services.rds.proxy.RdsMysqlIamLogins;
 import io.floci.aws.services.rds.proxy.RdsProxyBinding;
 import io.floci.aws.services.rds.proxy.RdsProxyManager;
 import io.floci.aws.services.rds.proxy.RdsProxyTlsCertificates;
 import io.floci.aws.services.rds.proxy.RdsSigV4Validator;
 import io.floci.aws.services.secretsmanager.SecretsManagerService;
 import io.floci.aws.services.secretsmanager.model.Secret;
+import io.floci.aws.testing.ParallelLocks;
+import io.floci.aws.testing.ParkingStore;
+import io.floci.aws.testutil.FreePorts;
 import io.floci.aws.testutil.LogCapture;
+import io.floci.core.storage.InMemoryStorage;
+import io.floci.core.storage.PersistentStorage;
+import io.floci.core.storage.StorageBackend;
+import io.floci.core.storage.WalDialect;
+import io.floci.core.storage.WalStorage;
+import jakarta.enterprise.inject.Instance;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.ArgumentMatchers;
+import org.mockito.InOrder;
 import org.mockito.Mockito;
+import tools.jackson.core.type.TypeReference;
 
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.lang.reflect.Field;
+import java.net.BindException;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -98,11 +121,13 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.LogRecord;
 import java.util.stream.Collectors;
 
+import static io.floci.aws.testing.Ec2ServiceFixtures.securityGroup;
 import static io.floci.aws.testing.ThreadStates.awaitBlockedOrDone;
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.*;
@@ -110,6 +135,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
@@ -119,6 +145,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -128,11 +155,12 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
+@ResourceLock(ParallelLocks.PORTS)
 class RdsServiceTest {
 
     private static final String PROXY_ROLE_ARN = "arn:aws:iam::123456789012:role/proxy";
     private static final List<String> PROXY_SUBNET_IDS =
-            List.of("subnet-default-a", "subnet-default-b");
+            List.of(Ec2Service.defaultSubnetId("us-east-1", "a", "000000000000"), Ec2Service.defaultSubnetId("us-east-1", "b", "000000000000"));
     private static final List<DbProxyAuth> PROXY_AUTH = List.of(new DbProxyAuth(
             "SECRETS", "arn:aws:secretsmanager:us-east-1:123456789012:secret:db-AbCdEf",
             "DISABLED", null, null));
@@ -162,6 +190,8 @@ class RdsServiceTest {
             "docdb8.0");
 
     private RdsService rdsService;
+    private EventBridgeService eventBridgeService;
+    private RdsEventPublisher eventPublisher;
     private RdsContainerManager containerManager;
     private RdsProxyManager proxyManager;
     private Ec2Service ec2Service;
@@ -169,9 +199,13 @@ class RdsServiceTest {
     private KmsService kmsService;
     private EmulatorConfig config;
     private EmulatorConfig.RdsServiceConfig rdsConfig;
+    /** The security groups the mocked EC2 knows, by id; see {@link #securityGroupsIn}. */
+    private final Map<String, SecurityGroup> securityGroups = new HashMap<>();
 
     @BeforeEach
     void setUp() {
+        eventBridgeService = mock(EventBridgeService.class);
+        eventPublisher = new RdsEventPublisher(eventBridgeService, JacksonConfig.jsonMapper());
         containerManager = mock(RdsContainerManager.class);
         proxyManager = mock(RdsProxyManager.class);
         ec2Service = mock(Ec2Service.class);
@@ -179,11 +213,8 @@ class RdsServiceTest {
         kmsService = mock(KmsService.class);
         when(kmsService.describeKey(any(), any())).thenThrow(
                 new AwsException("NotFoundException", "Key not found", 404));
-        doAnswer(invocation -> {
-            KmsKey key = new KmsKey();
-            key.setArn("arn:aws:kms:" + invocation.getArgument(1) + ":123456789012:key/secrets-manager");
-            return key;
-        }).when(kmsService).describeKey(eq("alias/aws/secretsmanager"), any());
+        stubAwsManagedKey("alias/aws/secretsmanager", "secrets-manager");
+        stubAwsManagedKey("alias/aws/rds", "rds");
         config = mock(EmulatorConfig.class);
         EmulatorConfig.ServicesConfig servicesConfig = mock(EmulatorConfig.ServicesConfig.class);
         rdsConfig = mock(EmulatorConfig.RdsServiceConfig.class);
@@ -197,7 +228,8 @@ class RdsServiceTest {
         when(rdsConfig.defaultPostgresImage()).thenReturn(Optional.empty());
         when(rdsConfig.defaultMysqlImage()).thenReturn(Optional.empty());
         when(rdsConfig.defaultMariadbImage()).thenReturn(Optional.empty());
-        when(rdsConfig.defaultSqlServerImage()).thenReturn("mcr.microsoft.com/mssql/server:2022-latest");
+        when(rdsConfig.defaultSqlServerImage())
+                .thenReturn("mcr.microsoft.com/mssql/server:2022-CU27-GDR2-ubuntu-22.04");
 
         rdsService = newService(containerManager, proxyManager,
                 new InMemoryStorage<>(), new InMemoryStorage<>(),
@@ -206,7 +238,7 @@ class RdsServiceTest {
         when(containerManager.tryStart(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()))
                 .thenReturn(new RdsContainerHandle("cont-id", "id", "localhost", 5432));
         when(ec2Service.resolveDefaultVpcId(any()))
-                .thenAnswer(invocation -> Ec2Service.defaultVpcId(invocation.getArgument(0)));
+                .thenAnswer(invocation -> Ec2Service.defaultVpcId(invocation.getArgument(0), "000000000000"));
         when(ec2Service.describeSubnets(any(), anyList(), any()))
                 .thenAnswer(invocation -> {
                     @SuppressWarnings("unchecked")
@@ -221,6 +253,852 @@ class RdsServiceTest {
                             .filter(Objects::nonNull)
                             .toList();
                 });
+        when(ec2Service.describeSecurityGroups(any(), anyList(), anyList(), anyMap()))
+                .thenAnswer(invocation -> invocation.<List<String>>getArgument(1).stream()
+                        .map(securityGroups::get)
+                        .filter(Objects::nonNull)
+                        .toList());
+    }
+
+    /** An AWS managed key's alias resolves to a key of that name in the region asked for. */
+    private void stubAwsManagedKey(String alias, String keyName) {
+        doAnswer(invocation -> {
+            KmsKey key = new KmsKey();
+            key.setArn("arn:aws:kms:" + invocation.getArgument(1) + ":123456789012:key/" + keyName);
+            return key;
+        }).when(kmsService).describeKey(eq(alias), any());
+    }
+
+    @Test
+    void createAcknowledgesAndPublishesBeforeTheDatabaseStarts() throws Exception {
+        when(rdsConfig.mock()).thenReturn(false);
+        CountDownLatch starting = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        when(containerManager.tryStart(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenAnswer(call -> {
+                    starting.countDown();
+                    if (!release.await(10, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("Test did not release database startup");
+                    }
+                    return new RdsContainerHandle("test-container", "test-runtime", "localhost", 5432);
+                });
+        try {
+            DbInstance response = beginStandaloneCreate("starting-db");
+            assertTrue(starting.await(5, TimeUnit.SECONDS));
+            assertEquals(DbInstanceStatus.CREATING, response.getStatus());
+            assertEquals(DbInstanceStatus.CREATING, rdsService.getDbInstance("starting-db").getStatus());
+            AwsException duplicate = assertThrows(AwsException.class, () -> beginStandaloneCreate("starting-db"));
+            assertEquals("DBInstanceAlreadyExists", duplicate.getErrorCode());
+            assertTimeoutPreemptively(Duration.ofSeconds(2), () -> {
+                AwsException modify = assertThrows(AwsException.class, () -> rdsService.modifyDbInstance(
+                        "starting-db", null, null, null, null, null, "us-east-1", false));
+                assertEquals("InvalidDBInstanceState", modify.getErrorCode());
+                AwsException reboot = assertThrows(AwsException.class, () -> rdsService.rebootDbInstance("starting-db"));
+                assertEquals("InvalidDBInstanceState", reboot.getErrorCode());
+                assertEquals(400, reboot.getHttpStatus());
+                assertEquals("Can only reboot db instances with state in: available, storage-optimization, "
+                        + "storage-initialization, incompatible-credentials, incompatible-parameters.  "
+                        + "Instance starting-db has state: creating.", reboot.getMessage());
+                DbInstance pending = rdsService.ensureInstanceBackend("starting-db", "us-east-1");
+                assertEquals(DbInstanceStatus.CREATING, pending.getStatus());
+                assertNull(pending.getContainerId());
+            });
+            release.countDown();
+            await().atMost(Duration.ofSeconds(5)).until(() ->
+                    rdsService.getDbInstance("starting-db").getStatus() == DbInstanceStatus.AVAILABLE);
+            assertEquals(DbInstanceStatus.CREATING, response.getStatus());
+        } finally {
+            release.countDown();
+            rdsService.checkReset();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void stalledInstanceStartHasABoundedDrain(boolean shutdown) throws Exception {
+        when(rdsConfig.mock()).thenReturn(false);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        when(containerManager.tryStart(any(), eq("slow-start"), any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenAnswer(call -> {
+                    started.countDown();
+                    try {
+                        release.await();
+                    } catch (InterruptedException interrupted) {
+                        // The Docker call can finish after shutdown interrupts the worker.
+                        release.await();
+                    }
+                    return new RdsContainerHandle("slow-container", "slow-start", "localhost", 5432);
+                });
+        try {
+            beginStandaloneCreate("slow-start");
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            if (shutdown) {
+                assertTimeoutPreemptively(Duration.ofSeconds(25), rdsService::shutdownInstanceStarts);
+                release.countDown();
+                await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                        verify(containerManager, atLeastOnce()).stopByRuntimeId(anyString()));
+                assertEquals(DbInstanceStatus.CREATING, rdsService.getDbInstance("slow-start").getStatus());
+                verify(proxyManager, never()).startProxy(any(), any(), any(), anyBoolean(), anyInt(), any(), anyInt(),
+                        any(), any(), any(), any(), any(), any());
+            } else {
+                // Qualified here and below: this file also uses the AWS StorageFactory of the same simple name.
+                io.floci.core.storage.StorageFactory storage = mock();
+                ContainerTeardown otherContainers = mock();
+                EmulatorInfoController controller = resetController(storage, otherContainers, List.of(rdsService));
+                AwsException busy = assertTimeoutPreemptively(Duration.ofSeconds(25),
+                        () -> assertThrows(AwsException.class, controller::reset));
+                assertEquals(503, busy.getHttpStatus());
+                assertEquals("ServiceUnavailable", busy.getErrorCode());
+                verifyNoInteractions(otherContainers, storage);
+                beginStandaloneCreate("next-start");
+                release.countDown();
+                rdsService.checkReset();
+                assertEquals(DbInstanceStatus.AVAILABLE, rdsService.getDbInstance("slow-start").getStatus());
+                assertEquals(DbInstanceStatus.AVAILABLE, rdsService.getDbInstance("next-start").getStatus());
+            }
+        } finally {
+            release.countDown();
+            rdsService.afterReset();
+            rdsService.shutdownInstanceStarts();
+        }
+    }
+
+    @Test
+    void laterResetRefusalReopensInstanceCreation() {
+        when(rdsConfig.mock()).thenReturn(false);
+        when(rdsConfig.proxyMaxPort()).thenReturn(7000);
+        doThrow(new IllegalStateException("Docker unavailable")).when(containerManager).stopForDelete(any(), any());
+        Resettable refusing = mock();
+        IllegalStateException refusal = new IllegalStateException("reset refused");
+        doAnswer(call -> {
+            AwsException busy = assertThrows(AwsException.class, () -> beginStandaloneCreate("during-check"));
+            assertEquals(503, busy.getHttpStatus());
+            assertEquals("DBInstanceNotFound", assertThrows(AwsException.class,
+                    () -> rdsService.getDbInstance("during-check")).getErrorCode());
+            verifyNoInteractions(containerManager, proxyManager);
+            throw refusal;
+        }).when(refusing).checkReset();
+        io.floci.core.storage.StorageFactory storage = mock();
+        ContainerTeardown otherContainers = mock();
+        EmulatorInfoController controller = resetController(storage, otherContainers, List.of(rdsService, refusing));
+
+        try {
+            assertSame(refusal, assertThrows(IllegalStateException.class, controller::reset));
+            verifyNoInteractions(otherContainers, storage);
+            assertEquals(7000, beginStandaloneCreate("during-check").getProxyPort());
+        } finally {
+            rdsService.shutdownInstanceStarts();
+        }
+    }
+
+    @Test
+    void resetStopsProxiesBeforeContainers() {
+        io.floci.core.storage.StorageFactory storage = mock();
+        EmulatorInfoController controller = resetController(storage, mock(), List.of(rdsService));
+
+        controller.reset();
+
+        InOrder teardown = inOrder(proxyManager, containerManager, storage);
+        teardown.verify(proxyManager).stopAllForReset();
+        teardown.verify(containerManager).stopAllForReset();
+        teardown.verify(storage).clearAll();
+    }
+
+    @Test
+    void failedRuntimeTeardownLeavesStorageForARetry() {
+        io.floci.core.storage.StorageFactory storage = mock();
+        EmulatorInfoController controller = resetController(storage, mock(), List.of(rdsService));
+        IllegalStateException failure = new IllegalStateException("Docker unavailable");
+        doThrow(failure).doNothing().when(containerManager).stopAllForReset();
+
+        assertSame(failure, assertThrows(IllegalStateException.class, controller::reset));
+        verify(storage, never()).clearAll();
+
+        controller.reset();
+        verify(storage).clearAll();
+        verify(containerManager, times(2)).stopAllForReset();
+    }
+
+    private EmulatorInfoController resetController(io.floci.core.storage.StorageFactory storage, ContainerTeardown otherContainers,
+                                                  List<Resettable> services) {
+        Instance<Resettable> resettables = mock();
+        when(resettables.iterator()).thenAnswer(call -> services.iterator());
+        Instance<ContainerTeardown> teardowns = mock();
+        when(teardowns.iterator()).thenAnswer(call -> List.of(otherContainers, rdsService).iterator());
+        return new EmulatorInfoController(null, null, storage, resettables, teardowns, null, config, null);
+    }
+
+    @Test
+    void deleteDuringProxyStartupKeepsTheIdentifierUntilCleanup() throws Exception {
+        when(rdsConfig.mock()).thenReturn(false);
+        CountDownLatch proxyStarting = new CountDownLatch(1);
+        CountDownLatch releaseProxy = new CountDownLatch(1);
+        doAnswer(call -> {
+            proxyStarting.countDown();
+            if (!releaseProxy.await(10, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Test did not release proxy startup");
+            }
+            return null;
+        }).when(proxyManager).startProxy(any(), any(), any(), anyBoolean(), anyInt(), any(), anyInt(),
+                any(), any(), any(), any(), any(), any());
+        String id = "delete-during-start";
+        try {
+            beginStandaloneCreate(id);
+            assertTrue(proxyStarting.await(5, TimeUnit.SECONDS));
+            DbInstance instance = rdsService.getDbInstance(id);
+            assertNull(instance.getContainerHost());
+            when(containerManager.getActiveHandle(instance.getDbInstanceArn()))
+                    .thenReturn(new RdsContainerHandle("cont-id", instance.getDbInstanceArn(), id, "localhost", 5432));
+            when(containerManager.createPostgresSnapshot("cont-id", "admin")).thenReturn("retained dump");
+            assertTimeoutPreemptively(Duration.ofSeconds(2), () -> rdsService.deleteDbInstance(id, "us-east-1", false));
+            rdsService.deleteDbInstance(id);
+            assertEquals(DbInstanceStatus.DELETING, rdsService.getDbInstance(id).getStatus());
+            AwsException duplicate = assertThrows(AwsException.class, () -> beginStandaloneCreate(id));
+            assertEquals("DBInstanceAlreadyExists", duplicate.getErrorCode());
+        } finally {
+            releaseProxy.countDown();
+            rdsService.checkReset();
+        }
+        AwsException deleted = assertThrows(AwsException.class, () -> rdsService.getDbInstance(id));
+        assertEquals("DBInstanceNotFound", deleted.getErrorCode());
+        verify(containerManager).tryStart(any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+        verify(containerManager).createPostgresSnapshot("cont-id", "admin");
+        verify(proxyManager).stopProxy(anyString());
+        verify(containerManager).removeVolume(any(), any(), any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void deferredDeleteRecoversTheRetainedBackupBeforeRemovingTheVolume(boolean retryOnBoot, @TempDir Path tempDir)
+            throws Exception {
+        when(rdsConfig.mock()).thenReturn(false);
+        String id = "delete-on-restore";
+        String region = "us-east-1";
+        DbInstance instance = rdsService.createDbInstance(id, "postgres", "16.3", "admin", "password",
+                "app", "db.t3.micro", 20, false, null, null, null);
+        // Startup had not published its runtime when the delete was accepted.
+        instance.setContainerId(null);
+        instance.setContainerHost(null);
+        instance.setContainerPort(0);
+        instance.setDeleteAutomatedBackupsAfterStart(false);
+        instance.setBackendCleanupRequired(true);
+        instance.setStatus(DbInstanceStatus.DELETING);
+        Path file = tempDir.resolve("instances.json");
+        TypeReference<Map<String, DbInstance>> type = new TypeReference<>() {};
+        new PersistentStorage<String, DbInstance>(file, type).put(region + "::" + id, instance);
+        PersistentStorage<String, DbInstance> instances = new PersistentStorage<>(file, type);
+        instances.load();
+        RdsContainerManager manager = mock(RdsContainerManager.class);
+        RdsService restarted = newService(manager, mock(RdsProxyManager.class), instances, new InMemoryStorage<>(),
+                new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>());
+
+        restarted.restorePersistedRuntime();
+        assertEquals(DbInstanceStatus.DELETING, restarted.getDbInstance(id).getStatus());
+        verify(manager, never()).stopForDelete(any(), any());
+        verify(manager, never()).removeVolume(any(), any(), any());
+
+        String arn = instance.getDbInstanceArn();
+        when(manager.tryStart(eq(arn), eq(id), eq(instance.getContainerStorageResourceId()),
+                eq(instance.getDockerVolumeName()), eq(DatabaseEngine.POSTGRES), any(), eq("admin"), eq("password"),
+                eq("app"), any())).thenReturn(new RdsContainerHandle("recovered", arn, id, "localhost", 5432));
+        when(manager.createPostgresSnapshot("recovered", "admin")).thenReturn("retained dump");
+        if (retryOnBoot) {
+            restarted.restorePersistedRuntime();
+        } else {
+            restarted.deleteDbInstance(id, region, true);
+        }
+        verify(manager).removeVolume(arn, instance.getContainerStorageResourceId(), instance.getDockerVolumeName());
+        assertEquals("DBInstanceNotFound", assertThrows(AwsException.class, () -> restarted.getDbInstance(id))
+                .getErrorCode());
+
+        String target = "restored-db";
+        when(manager.tryStart(any(), eq(target), any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn(new RdsContainerHandle("restored", target, "localhost", 5432));
+        restarted.restoreDbInstanceToPointInTime(restoreLatestBackup(target, instance), region);
+        verify(manager).restorePostgresSnapshot("restored", "admin", "retained dump");
+    }
+
+    @Test
+    void firstDataRequestCanFinishStartingTheInstanceBeforeTheCreateWorkerRuns() {
+        when(rdsConfig.mock()).thenReturn(false);
+        onFirstInstanceWrite(() -> rdsService.ensureInstanceBackend("early-request", "us-east-1"));
+        try {
+            assertEquals(DbInstanceStatus.CREATING, beginStandaloneCreate("early-request").getStatus());
+        } finally {
+            rdsService.checkReset();
+        }
+        DbInstance instance = rdsService.getDbInstance("early-request");
+        assertEquals(DbInstanceStatus.AVAILABLE, instance.getStatus());
+        assertEquals("cont-id", instance.getContainerId());
+        verify(containerManager).tryStart(any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+        verify(containerManager, never()).stopByRuntimeId(any());
+    }
+
+    @Test
+    void deleteBeforeStartupKeepsARestorableBackup() {
+        String id = "early-delete";
+        String region = "us-east-1";
+        when(containerManager.createPostgresSnapshot("cont-id", "admin")).thenReturn("retained dump");
+        onFirstInstanceWrite(() -> {
+            rdsService.deleteDbInstance(id, region, false);
+            assertEquals(DbInstanceStatus.DELETING, rdsService.getDbInstance(id).getStatus());
+            verify(containerManager, never()).removeVolume(any(), any(), any());
+        });
+        DbInstance created;
+        try {
+            created = beginStandaloneCreate(id);
+            rdsService.checkReset();
+        } finally {
+            rdsService.afterReset();
+        }
+        assertEquals("DBInstanceNotFound", assertThrows(AwsException.class,
+                () -> rdsService.getDbInstance(id)).getErrorCode());
+        rdsService.restoreDbInstanceToPointInTime(restoreLatestBackup("restored-db", created), region);
+        verify(containerManager).restorePostgresSnapshot("cont-id", "admin", "retained dump");
+    }
+
+    private static PointInTimeRestoreRequest restoreLatestBackup(String target, DbInstance source) {
+        return new PointInTimeRestoreRequest(target, null, source.getDbiResourceId(), null, null, true,
+                null, null, null, null, null, null, null, null, null, null, null, null, null, null,
+                null, null, Map.of());
+    }
+
+    @Test
+    void modifyingACreatingInstanceLeavesStartupToTheWorker() {
+        when(rdsConfig.mock()).thenReturn(false);
+        String id = "early-modify";
+        onFirstInstanceWrite(() -> {
+            AwsException failure = assertThrows(AwsException.class,
+                    () -> rdsService.modifyDbInstance(id, null, null, null, null, null, "us-east-1", false));
+            assertEquals("InvalidDBInstanceState", failure.getErrorCode());
+            assertEquals(400, failure.getHttpStatus());
+            assertEquals("Database instance is not in available state.", failure.getMessage());
+            DbInstance pending = rdsService.getDbInstance(id);
+            assertEquals(DbInstanceStatus.CREATING, pending.getStatus());
+            assertTrue(pending.isAutoMinorVersionUpgrade());
+        });
+        try {
+            assertEquals(DbInstanceStatus.CREATING, beginStandaloneCreate(id).getStatus());
+        } finally {
+            rdsService.checkReset();
+        }
+        DbInstance ready = rdsService.getDbInstance(id);
+        assertEquals(DbInstanceStatus.AVAILABLE, ready.getStatus());
+        assertEquals("cont-id", ready.getContainerId());
+        verify(proxyManager).startProxy(any(), any(), any(), anyBoolean(), eq(ready.getProxyPort()), any(),
+                anyInt(), any(), any(), any(), any(), any(), any());
+        DbInstance modified = rdsService.modifyDbInstance(id, null, null, null, null, null, "us-east-1", false);
+        assertFalse(modified.isAutoMinorVersionUpgrade());
+    }
+
+    private void onFirstInstanceWrite(Runnable request) {
+        StorageBackend<String, DbInstance> instances = spy(new InMemoryStorage<String, DbInstance>());
+        rdsService = newService(containerManager, proxyManager, instances, new InMemoryStorage<>(),
+                new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>());
+        AtomicBoolean firstWrite = new AtomicBoolean(true);
+        doAnswer(call -> {
+            call.callRealMethod();
+            if (firstWrite.getAndSet(false)) {
+                // The instance is visible here, before the create worker has been scheduled.
+                request.run();
+            }
+            return null;
+        }).when(instances).put(anyString(), any());
+    }
+
+    @Test
+    void failedBackgroundStartStaysFailedIfRecoveryCannotStartTheDatabase() {
+        when(rdsConfig.mock()).thenReturn(false);
+        when(containerManager.tryStart(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenThrow(new IllegalStateException("database refused startup"));
+        try {
+            assertEquals(DbInstanceStatus.CREATING, beginStandaloneCreate("failed-start").getStatus());
+            await().atMost(Duration.ofSeconds(5)).until(() ->
+                    rdsService.getDbInstance("failed-start").getStatus() == DbInstanceStatus.FAILED);
+            rdsService.checkReset();
+            rdsService.clear();
+            rdsService.restorePersistedRuntime();
+            assertEquals(DbInstanceStatus.FAILED, rdsService.getDbInstance("failed-start").getStatus());
+        } finally {
+            rdsService.checkReset();
+        }
+    }
+
+    private DbInstance beginStandaloneCreate(String id) {
+        return rdsService.beginCreateDbInstance(id, "postgres", "16.3", "admin", "password", "dbname",
+                "db.t3.micro", 20, false, null, null, null, null, false, false, null,
+                Map.of(), List.of(), null, null, true, DbInstanceSettings.defaults(), null, null, null);
+    }
+
+    @Test
+    void startingAnInstanceWaitsForItsLockWithoutHoldingTheServiceLock() throws Exception {
+        when(rdsConfig.mock()).thenReturn(true);
+        rdsService.createDbInstance("lock-order", "postgres", "13", "admin", "password",
+                "dbname", "db.t3.micro", 20, false, null, null, null, null, false, false, null,
+                Map.of(), List.of(), null, null, true, DbInstanceSettings.defaults(), null, 5432);
+        rdsService.stopDbInstance("lock-order", "us-east-1");
+        DbInstance instance = rdsService.getDbInstance("lock-order");
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        AtomicReference<Thread> startingThread = new AtomicReference<>();
+        try {
+            Future<DbInstance> started;
+            synchronized (instance) {
+                started = executor.submit(() -> {
+                    startingThread.set(Thread.currentThread());
+                    return rdsService.startDbInstance("lock-order");
+                });
+                awaitBlockedOrDone(startingThread, started);
+                assertFalse(started.isDone(), "Start must wait for the instance publication lock");
+                Future<Boolean> serviceAvailable = executor.submit(() -> {
+                    synchronized (rdsService) {
+                        return true;
+                    }
+                });
+                boolean acquired;
+                try {
+                    acquired = serviceAvailable.get(2, TimeUnit.SECONDS);
+                } catch (TimeoutException expected) {
+                    acquired = false;
+                }
+                assertTrue(acquired, "An instance lock waiter must not hold the service lock");
+            }
+            started.get(5, TimeUnit.SECONDS);
+            assertEquals(DbInstanceStatus.AVAILABLE, rdsService.getDbInstance("lock-order").getStatus());
+        } finally {
+            executor.shutdownNow();
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void stoppedDsqlPortConflictDoesNotAbortOtherRestores(boolean clusterCase) {
+        when(rdsConfig.mock()).thenReturn(true);
+        when(rdsConfig.proxyMaxPort()).thenReturn(7001);
+        StorageBackend<String, DbInstance> instances = new InMemoryStorage<>();
+        StorageBackend<String, DbCluster> clusters = new InMemoryStorage<>();
+        RdsService initial = newService(containerManager, proxyManager, instances, clusters,
+                new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>());
+        if (clusterCase) {
+            DbCluster stopped = initial.createDbCluster("stopped", "aurora-mysql", "8.0", "admin",
+                    "password", "dbname", false, null);
+            stopped.setStatus(DbInstanceStatus.STOPPED);
+            clusters.put("us-east-1::stopped", stopped);
+        } else {
+            DbInstance stopped = initial.createDbInstance("stopped", "postgres", "13", "admin", "password",
+                    "dbname", "db.t3.micro", 20, false, null, null, null, null, false, false, null,
+                    Map.of(), List.of(), null, null, true, DbInstanceSettings.defaults(), null, 5432);
+            stopped.setStatus(DbInstanceStatus.STOPPED);
+            instances.put("us-east-1::stopped", stopped);
+        }
+        DbInstance healthy = initial.createDbInstance("healthy", "postgres", "13", "admin", "password",
+                "dbname", "db.t3.micro", 20, false, null, null, null, null, false, false, null,
+                Map.of(), List.of(), null, null, true, DbInstanceSettings.defaults(), null, 5432);
+        healthy.setStatus(DbInstanceStatus.CREATING);
+        instances.put("us-east-1::healthy", healthy);
+        configureDsqlPort(7000, true, false);
+        RdsService restored = newService(containerManager, proxyManager, instances, clusters,
+                new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>());
+
+        assertDoesNotThrow(restored::restorePersistedRuntime);
+
+        assertEquals(DbInstanceStatus.AVAILABLE, restored.getDbInstance("healthy").getStatus());
+        if (clusterCase) {
+            DbCluster stopped = restored.getDbCluster("stopped");
+            assertEquals(DbInstanceStatus.STOPPED, stopped.getStatus());
+            assertEquals(7000, stopped.getProxyPort());
+            assertEquals("password", stopped.getMasterPassword());
+            assertEquals("dbname", stopped.getDatabaseName());
+        } else {
+            DbInstance stopped = restored.getDbInstance("stopped");
+            assertEquals(DbInstanceStatus.STOPPED, stopped.getStatus());
+            assertEquals(7000, stopped.getProxyPort());
+            assertEquals("password", stopped.getMasterPassword());
+            assertEquals("dbname", stopped.getDbName());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void stoppedDatabaseReassignsReservedPortWhenCapacityReturns(boolean clusterCase) {
+        when(rdsConfig.mock()).thenReturn(true);
+        when(rdsConfig.proxyMaxPort()).thenReturn(7001);
+        StorageBackend<String, DbInstance> instances = new InMemoryStorage<>();
+        StorageBackend<String, DbCluster> clusters = new InMemoryStorage<>();
+        RdsService initial = newService(containerManager, proxyManager, instances, clusters,
+                new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>());
+        if (clusterCase) {
+            DbCluster stopped = initial.createDbCluster("stopped", "aurora-mysql", "8.0", "admin",
+                    "password", "dbname", false, null);
+            stopped.setStatus(DbInstanceStatus.STOPPED);
+            clusters.put("us-east-1::stopped", stopped);
+        } else {
+            DbInstance stopped = initial.createDbInstance("stopped", "postgres", "13", "admin", "password",
+                    "dbname", "db.t3.micro", 20, false, null, null, null, null, false, false, null,
+                    Map.of(), List.of(), null, null, true, DbInstanceSettings.defaults(), null, 5432);
+            stopped.setStatus(DbInstanceStatus.STOPPED);
+            instances.put("us-east-1::stopped", stopped);
+        }
+        initial.createDbInstance("healthy", "postgres", "13", "admin", "password",
+                "dbname", "db.t3.micro", 20, false, null, null, null, null, false, false, null,
+                Map.of(), List.of(), null, null, true, DbInstanceSettings.defaults(), null, 5432);
+        configureDsqlPort(7000, true, false);
+        RdsService restored = newService(containerManager, proxyManager, instances, clusters,
+                new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>());
+        restored.restorePersistedRuntime();
+        when(rdsConfig.mock()).thenReturn(false);
+        clearInvocations(containerManager, proxyManager);
+
+        AwsException exhausted = assertThrows(AwsException.class, () -> {
+            if (clusterCase) {
+                restored.startDbCluster("stopped", "us-east-1");
+            } else {
+                restored.startDbInstance("stopped");
+            }
+        });
+        assertEquals("InsufficientDBInstanceCapacity", exhausted.getErrorCode());
+        assertEquals(DbInstanceStatus.STOPPED, clusterCase
+                ? restored.getDbCluster("stopped").getStatus() : restored.getDbInstance("stopped").getStatus());
+        verifyNoInteractions(containerManager, proxyManager);
+
+        restored.deleteDbInstance("healthy");
+        clearInvocations(containerManager, proxyManager);
+        if (clusterCase) {
+            restored.startDbCluster("stopped", "us-east-1");
+            assertEquals(7001, restored.getDbCluster("stopped").getProxyPort());
+            assertEquals(7001, restored.getDbCluster("stopped").getEndpoint().port());
+            assertEquals(DbInstanceStatus.AVAILABLE, restored.getDbCluster("stopped").getStatus());
+        } else {
+            restored.startDbInstance("stopped");
+            assertEquals(7001, restored.getDbInstance("stopped").getProxyPort());
+            assertEquals(7001, restored.getDbInstance("stopped").getEndpoint().port());
+            assertEquals(DbInstanceStatus.AVAILABLE, restored.getDbInstance("stopped").getStatus());
+        }
+        verify(containerManager).tryStart(any(), eq("stopped"), any(), any(), any(), any(), any(), any(),
+                any(), any());
+        verify(proxyManager).startProxy(any(), any(), any(), anyBoolean(), eq(7001), any(), anyInt(), any(),
+                any(), any(), any(), any(), any());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false,false", "false,false,true", "false,true,false", "false,true,true",
+            "true,false,false", "true,false,true", "true,true,false", "true,true,true"})
+    void secretFailureDoesNotPreventBackendRecovery(boolean clusterCase, boolean migratePort,
+                                                     boolean missingSecret) throws Exception {
+        when(rdsConfig.mock()).thenReturn(true);
+        SecretsManagerService secrets = spy(realSecretsForOptOut());
+        StorageBackend<String, DbInstance> instances = new InMemoryStorage<>();
+        StorageBackend<String, DbCluster> clusters = new InMemoryStorage<>();
+        RdsService initial = newService(containerManager, proxyManager, instances, clusters,
+                new InMemoryStorage<>(), new InMemoryStorage<>(), secrets);
+        DbInstance instance = null;
+        DbCluster cluster = null;
+        if (clusterCase) {
+            cluster = initial.createDbCluster("managed", "aurora-mysql", "8.0", "admin", "password",
+                    "dbname", false, null);
+        } else {
+            instance = initial.createDbInstance("managed", "postgres", "13", "admin", "password",
+                    "dbname", "db.t3.micro", 20, false, null, null, null, null, false, false, null,
+                    Map.of(), List.of(), null, null, true, DbInstanceSettings.defaults(), null, 5432);
+        }
+        int oldPort = clusterCase ? cluster.getProxyPort() : instance.getProxyPort();
+        Secret secret = secrets.createSecret("broken-endpoint", "{}", null, null, null, List.of(),
+                "rds", "us-east-1");
+        if (clusterCase) {
+            cluster.setMasterUserSecretArn(secret.getArn());
+            clusters.put("us-east-1::managed", cluster);
+        } else {
+            instance.setMasterUserSecretArn(secret.getArn());
+            instances.put("us-east-1::managed", instance);
+        }
+        if (missingSecret) {
+            doThrow(new AwsException("ResourceNotFoundException", "Secret not found", 400))
+                    .when(secrets).getSecretValue(eq(secret.getArn()), isNull(), isNull(), eq("us-east-1"));
+        } else {
+            doThrow(new IllegalStateException("temporary write failure")).when(secrets)
+                    .putSecretValue(eq(secret.getArn()), anyString(), isNull(), isNull(), eq("us-east-1"), isNull());
+        }
+        if (migratePort) {
+            configureDsqlPort(oldPort, true, false);
+        }
+        when(rdsConfig.mock()).thenReturn(false);
+        clearInvocations(containerManager, proxyManager);
+        RdsService restored = newService(containerManager, proxyManager, instances, clusters,
+                new InMemoryStorage<>(), new InMemoryStorage<>(), secrets);
+
+        assertDoesNotThrow(restored::restorePersistedRuntime);
+
+        int actualPort = clusterCase ? restored.getDbCluster("managed").getProxyPort()
+                : restored.getDbInstance("managed").getProxyPort();
+        assertEquals(migratePort ? oldPort + 1 : oldPort, actualPort);
+        assertEquals(DbInstanceStatus.AVAILABLE, clusterCase
+                ? restored.getDbCluster("managed").getStatus() : restored.getDbInstance("managed").getStatus());
+        verify(containerManager).tryStart(any(), eq("managed"), any(), any(), any(), any(), any(), any(),
+                any(), any());
+        verify(proxyManager).startProxy(any(), any(), any(), anyBoolean(), eq(actualPort), any(), anyInt(), any(),
+                any(), any(), any(), any(), any());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false,false", "false,true,false", "true,false,false", "true,true,false",
+            "false,false,true", "false,true,true", "true,false,true", "true,true,true"})
+    void migratedManagedSecretKeepsItsPasswordAndTracksTheConnectablePort(boolean clusterCase,
+                                                                          boolean stopped,
+                                                                          boolean retryFailure) throws Exception {
+        when(rdsConfig.mock()).thenReturn(true);
+        when(rdsConfig.advertiseRequestedPort()).thenReturn(true);
+        SecretsManagerService secrets = spy(realSecretsForOptOut());
+        StorageBackend<String, DbInstance> instances = new InMemoryStorage<>();
+        StorageBackend<String, DbCluster> clusters = new InMemoryStorage<>();
+        RdsService initial = newService(containerManager, proxyManager, instances, clusters,
+                new InMemoryStorage<>(), new InMemoryStorage<>(), secrets);
+        DbInstance instance = null;
+        DbCluster cluster = null;
+        String host;
+        int initialPort;
+        if (clusterCase) {
+            cluster = initial.createDbCluster("managed", "aurora-mysql", "8.0", "admin", "password",
+                    "dbname", false, null, null, null, false, null, null, null, null, false, null,
+                    null, false, 3306);
+            host = cluster.getEndpoint().address();
+            initialPort = cluster.getProxyPort();
+        } else {
+            instance = initial.createDbInstance("managed", "postgres", "13", "admin", "password",
+                    "dbname", "db.t3.micro", 20, false, null, null, null, null, false, false, null,
+                    Map.of(), List.of(), null, null, true, DbInstanceSettings.defaults(), null, 5432);
+            host = instance.getEndpoint().address();
+            initialPort = instance.getProxyPort();
+        }
+        String value = JacksonConfig.jsonMapper().writeValueAsString(Map.of("username", "admin", "password", "password",
+                "host", host, "port", initialPort, "custom", "retained"));
+        Secret secret = secrets.createSecret("managed-endpoint", value, null, null, null, List.of(), "rds", "us-east-1");
+        if (clusterCase) {
+            cluster.setMasterUserSecretArn(secret.getArn());
+            cluster.setStatus(stopped ? DbInstanceStatus.STOPPED : DbInstanceStatus.AVAILABLE);
+            clusters.put("us-east-1::managed", cluster);
+        } else {
+            instance.setMasterUserSecretArn(secret.getArn());
+            instance.setStatus(stopped ? DbInstanceStatus.STOPPED : DbInstanceStatus.AVAILABLE);
+            instances.put("us-east-1::managed", instance);
+        }
+        if (retryFailure) {
+            doThrow(new IllegalStateException("secret write temporarily unavailable")).doCallRealMethod()
+                    .when(secrets).putSecretValue(eq(secret.getArn()), anyString(), isNull(), isNull(),
+                            eq("us-east-1"), isNull());
+        }
+        configureDsqlPort(initialPort, true, false);
+        RdsService restored = newService(containerManager, proxyManager, instances, clusters,
+                new InMemoryStorage<>(), new InMemoryStorage<>(), secrets);
+
+        restored.restorePersistedRuntime();
+        if (retryFailure) {
+            restored = newService(containerManager, proxyManager, instances, clusters,
+                    new InMemoryStorage<>(), new InMemoryStorage<>(), secrets);
+            restored.restorePersistedRuntime();
+        }
+
+        Map<String, Object> migrated = JacksonConfig.jsonMapper().readValue(
+                secrets.getSecretValue(secret.getArn(), null, null, "us-east-1").getSecretString(),
+                new TypeReference<Map<String, Object>>() {});
+        int newPort = clusterCase ? restored.getDbCluster("managed").getProxyPort()
+                : restored.getDbInstance("managed").getProxyPort();
+        String newHost = clusterCase ? restored.getDbCluster("managed").getEndpoint().address()
+                : restored.getDbInstance("managed").getEndpoint().address();
+        assertNotEquals(initialPort, newPort);
+        assertEquals(newPort, migrated.get("port"));
+        assertEquals(newHost, migrated.get("host"));
+        assertEquals("password", migrated.get("password"));
+        assertEquals("retained", migrated.get("custom"));
+        int versions = secrets.describeSecret(secret.getArn(), "us-east-1").getVersions().size();
+        RdsService unchanged = newService(containerManager, proxyManager, instances, clusters,
+                new InMemoryStorage<>(), new InMemoryStorage<>(), secrets);
+        unchanged.restorePersistedRuntime();
+        assertEquals(versions, secrets.describeSecret(secret.getArn(), "us-east-1").getVersions().size());
+    }
+
+    private void configureDsqlPort(int port, boolean enabled, boolean mockMode) {
+        EmulatorConfig.DsqlServiceConfig dsql = mock(EmulatorConfig.DsqlServiceConfig.class);
+        when(config.services().dsql()).thenReturn(dsql);
+        when(dsql.enabled()).thenReturn(enabled);
+        when(dsql.mock()).thenReturn(mockMode);
+        when(dsql.port()).thenReturn(port);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rdsAndDsqlListenersCoexistInEitherStartupOrder(boolean dsqlFirst) throws Exception {
+        int[] ports = FreePorts.anyInterfacePorts(2);
+        int dsqlPort = Math.min(ports[0], ports[1]);
+        configureDsqlPort(dsqlPort, true, false);
+        int rdsPortCandidate = Math.max(ports[0], ports[1]);
+        when(rdsConfig.proxyBasePort()).thenReturn(rdsPortCandidate);
+        when(rdsConfig.proxyMaxPort()).thenReturn(rdsPortCandidate);
+        when(rdsConfig.proxyMaxConnections()).thenReturn(10);
+        DsqlEndpoint dsql = new DsqlEndpoint(mock(DsqlTlsCertificates.class), mock(IamService.class),
+                mock(IamAuthTokenAuthorizer.class), mock(DsqlPrincipals.class),
+                dsqlEndpointConfig(dsqlPort), Clock.systemUTC());
+        RdsProxyManager manager = new RdsProxyManager(mock(RdsSigV4Validator.class),
+                mock(RdsProxyTlsCertificates.class), config, RdsBackendGate.OPEN, containerManager,
+                mock(RdsMysqlIamLogins.class));
+        RdsService service = newService(containerManager, manager, new InMemoryStorage<>(),
+                new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>());
+        DsqlCluster dsqlCluster = new DsqlCluster();
+        dsqlCluster.setEndpoint("test.dsql.localhost.floci.io");
+        int rdsPort = 0;
+        try {
+            if (dsqlFirst) {
+                dsql.register(dsqlCluster, new DsqlDatabases.Backend("localhost", 1, "app", "admin", "secret", null, null));
+            }
+            DbCluster cluster = service.createDbCluster("coexist", "aurora-postgresql", "16.3",
+                    "admin", "secret", "app", false, null);
+            rdsPort = cluster.getProxyPort();
+            if (!dsqlFirst) {
+                dsql.register(dsqlCluster, new DsqlDatabases.Backend("localhost", 1, "app", "admin", "secret", null, null));
+            }
+            assertNotEquals(dsqlPort, rdsPort);
+            assertEquals(rdsPort, cluster.getEndpoint().port());
+            assertEquals(dsqlPort, dsql.port());
+            dsql.unregister(dsqlCluster);
+            assertThrows(IOException.class, () -> {
+                try (ServerSocket unexpected = new ServerSocket(dsqlPort)) {
+                    fail("DSQL keeps its shared listener after cluster removal");
+                }
+            });
+            service.deleteDbCluster("coexist");
+            DbCluster replacement = service.createDbCluster("coexist-again", "aurora-postgresql", "16.3",
+                    "admin", "secret", "app", false, null);
+            assertEquals(rdsPort, replacement.getProxyPort());
+        } finally {
+            manager.stopAll();
+            dsql.stop();
+        }
+        int releasedRdsPort = rdsPort;
+        await().atMost(Duration.ofSeconds(5)).ignoreException(BindException.class).untilAsserted(() -> {
+            try (ServerSocket dsqlReleased = new ServerSocket();
+                    ServerSocket rdsReleased = new ServerSocket()) {
+                dsqlReleased.setReuseAddress(true);
+                rdsReleased.setReuseAddress(true);
+                dsqlReleased.bind(new InetSocketAddress(dsqlPort));
+                rdsReleased.bind(new InetSocketAddress(releasedRdsPort));
+                assertEquals(dsqlPort, dsqlReleased.getLocalPort());
+                assertEquals(releasedRdsPort, rdsReleased.getLocalPort());
+            }
+        });
+    }
+
+    private EmulatorConfig dsqlEndpointConfig(int port) {
+        EmulatorConfig endpointConfig = mock(EmulatorConfig.class, Mockito.RETURNS_DEEP_STUBS);
+        when(endpointConfig.services().dsql().port()).thenReturn(port);
+        return endpointConfig;
+    }
+
+    @Test
+    void dbProxyReservesDsqlPortBeforeEitherListenerStartsAndAfterDeletion() {
+        configureDsqlPort(5432, true, false);
+        DbProxy proxy = proxyForEndpoints("first", "POSTGRESQL");
+        assertEquals(7000, proxy.getProxyPort());
+        assertEquals(proxy.getEndpointHost(), proxy.getEndpoint());
+        rdsService.deleteDbProxy("first");
+        DbProxy replacement = proxyForEndpoints("replacement", "POSTGRESQL");
+        assertEquals(7000, replacement.getProxyPort());
+        assertEquals(proxy.getEndpoint(), replacement.getEndpoint());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false,5432", "true,true,5432", "true,false,0", "true,false,15432"})
+    void dbProxyKeepsPreferredPortWhenDsqlDoesNotReserveIt(boolean enabled, boolean mockMode, int port) {
+        configureDsqlPort(port, enabled, mockMode);
+        assertEquals(5432, proxyForEndpoints("preferred", "POSTGRESQL").getProxyPort());
+    }
+
+    @Test
+    void dsqlPortIsExcludedFromTheRdsAllocationPool() {
+        configureDsqlPort(7000, true, false);
+        when(rdsConfig.mock()).thenReturn(true);
+        DbCluster cluster = rdsService.createDbCluster("pool", "aurora-postgresql", "16.3",
+                "admin", "secret", "app", false, null);
+        assertEquals(7001, cluster.getProxyPort());
+        assertEquals(7001, cluster.getEndpoint().port());
+    }
+
+    @Test
+    void explicitlyRequestedDsqlPortFailsBeforeInstancePublication() {
+        configureDsqlPort(7000, true, false);
+        when(rdsConfig.mock()).thenReturn(true);
+        AwsException failure = assertThrows(AwsException.class, () -> rdsService.createDbInstance("reserved",
+                "postgres", "16.3", "admin", "secret", "app", "db.r5.large", 20, false, null, null,
+                null, null, false, false, null, Map.of(), List.of(), null, null, true,
+                DbInstanceSettings.defaults(), false, 7000, false));
+        assertEquals("InvalidParameterValue", failure.getErrorCode());
+        assertThrows(AwsException.class, () -> rdsService.getDbInstance("reserved"));
+        verifyNoInteractions(containerManager, proxyManager);
+    }
+
+    @Test
+    void onlyDsqlPortInRdsPoolFailsWithoutPublishingAResource() {
+        configureDsqlPort(7000, true, false);
+        when(rdsConfig.proxyMaxPort()).thenReturn(7000);
+        when(rdsConfig.mock()).thenReturn(true);
+        AwsException failure = assertThrows(AwsException.class, () -> rdsService.createDbCluster(
+                "no-port", "aurora-postgresql", "16.3", "admin", "secret", "app", false, null));
+        assertEquals("InsufficientDBInstanceCapacity", failure.getErrorCode());
+        assertThrows(AwsException.class, () -> rdsService.getDbCluster("no-port"));
+        verifyNoInteractions(containerManager, proxyManager);
+    }
+
+    @Test
+    void storedProxySelectorsAreAccountAndRegionScopedAndDoNotMigrateLegacyKeys() {
+        String account = "123456789012";
+        InMemoryStorage<String, DbProxy> rawProxies = new InMemoryStorage<>();
+        InMemoryStorage<String, DbProxyTargetGroup> rawGroups = new InMemoryStorage<>();
+        DbProxy proxy = persistedProxy("one", "us-east-1", account, "one", 5432);
+        proxy.setTags(new LinkedHashMap<>(Map.of("Owner", "team-a")));
+        DbProxyTargetGroup one = persistedTargetGroup("one", "us-east-1", account, "one");
+        DbProxyTargetGroup two = persistedTargetGroup("two", "us-east-1", account, "two");
+        rawProxies.put("one", proxy);
+        rawGroups.put("one", one);
+        rawGroups.put(account + "/us-east-1::two", two);
+        RdsService service = proxyStoreService(regionResolver, config,
+                new AccountAwareStorageBackend<>(rawProxies, null, account),
+                new AccountAwareStorageBackend<>(rawGroups, null, account),
+                new InMemoryStorage<>(), new InMemoryStorage<>());
+        assertEquals(Optional.of(proxy.getDbProxyArn()), service.findStoredArn("proxy", List.of("one"), "us-east-1"));
+        assertEquals(Optional.of(one.getTargetGroupArn()),
+                service.findStoredArn("target-group", List.of("one", "default"), "us-east-1"));
+        assertEquals(Optional.of(two.getTargetGroupArn()),
+                service.findStoredArn("target-group", List.of("two", "default"), "us-east-1"));
+        assertEquals(Optional.empty(), service.findStoredArn("target-group", List.of("default"), "us-east-1"));
+        assertEquals(Optional.empty(), service.findStoredArn("proxy", List.of("one"), "us-west-2"));
+        assertEquals(Map.of("Owner", "team-a"), service.storedTags(proxy.getDbProxyArn()));
+        assertEquals(Map.of(), service.storedTags(proxy.getDbProxyArn().replace(account, "999999999999")));
+        assertEquals(Set.of("one"), rawProxies.keys());
+        assertEquals(Set.of("one", account + "/us-east-1::two"), rawGroups.keys());
+        RdsService foreign = proxyStoreService(new RegionResolver("us-east-1", "999999999999"), config,
+                new AccountAwareStorageBackend<>(rawProxies, null, account),
+                new AccountAwareStorageBackend<>(rawGroups, null, account),
+                new InMemoryStorage<>(), new InMemoryStorage<>());
+        assertEquals(Optional.empty(), foreign.findStoredArn("proxy", List.of("one"), "us-east-1"));
+    }
+
+    @Test
+    void storedIamTagsReadLegacyRecordsWithoutMigratingOrMutatingThem() {
+        String arn = "arn:aws:rds:us-east-1:123456789012:cluster:legacy-tags";
+        InMemoryStorage<String, DbCluster> records = new InMemoryStorage<>();
+        DbCluster cluster = new DbCluster();
+        cluster.setDbClusterIdentifier("legacy-tags");
+        cluster.setDbClusterArn(arn);
+        cluster.setTags(new LinkedHashMap<>(Map.of("Owner", "fixture")));
+        records.put("legacy-tags", cluster);
+        RdsService service = newService(containerManager, proxyManager, new InMemoryStorage<>(),
+                new AccountAwareStorageBackend<>(records, null, "123456789012"),
+                new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>());
+        Map<String, String> read = service.storedTags(arn);
+        assertEquals(Map.of("Owner", "fixture"), read);
+        read.put("Owner", "changed-copy");
+        assertEquals(Map.of("Owner", "fixture"), cluster.getTags());
+        assertEquals(Set.of("legacy-tags"), records.keys());
+        assertEquals(Map.of(), service.storedTags(arn.replace("123456789012", "999999999999")));
     }
 
     @Test
@@ -260,7 +1138,8 @@ class RdsServiceTest {
         assertEquals(DatabaseEngine.SQLSERVER, instance.getEngine());
         assertEquals("sqlserver-se", instance.getEngineIdentifier());
         verify(containerManager).tryStart(any(), any(), any(), any(), eq(DatabaseEngine.SQLSERVER),
-                eq("mcr.microsoft.com/mssql/server:2022-latest"), eq("sa"), eq("Password123!"), isNull(), any());
+                eq("mcr.microsoft.com/mssql/server:2022-CU27-GDR2-ubuntu-22.04"), eq("sa"), eq("Password123!"),
+                isNull(), any());
     }
 
     @Test
@@ -632,7 +1511,7 @@ class RdsServiceTest {
             return null;
         }).when(certificates).ensureHost(anyString());
         RdsProxyManager manager = new RdsProxyManager(mock(RdsSigV4Validator.class), certificates,
-                config, RdsBackendGate.OPEN, containerManager);
+                config, RdsBackendGate.OPEN, containerManager, mock(RdsMysqlIamLogins.class));
         RdsService service = newService(containerManager, manager, new InMemoryStorage<>(),
                 new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>());
         service.createGlobalCluster("unrelated-global", null, "aurora-postgresql", "16.3",
@@ -1563,10 +2442,8 @@ class RdsServiceTest {
 
     @Test
     void vpcSecurityGroupsPersistThroughCreateModifyAndCloudFormationsExactSet() {
-        DbInstance instance = rdsService.createDbInstance("mydb", "postgres", "13",
-                "admin", "password", "dbname", "db.t3.micro",
-                20, false, null, null, null, null, false, false, null,
-                Map.of(), List.of("sg-created"));
+        securityGroupsIn("vpc-default", "sg-created", "sg-updated-a", "sg-updated-b");
+        DbInstance instance = createInstanceWithGroups(null, List.of("sg-created"));
 
         assertEquals(List.of("sg-created"), instance.getVpcSecurityGroupIds());
 
@@ -1581,11 +2458,184 @@ class RdsServiceTest {
                 .getVpcSecurityGroupIds());
         assertEquals(List.of(), rdsService.getDbInstance("mydb").getVpcSecurityGroupIds());
 
+        vpcDefaultGroup("vpc-default", "sg-default");
+        assertEquals(List.of("sg-default"), rdsService.defaultVpcSecurityGroupIds("us-east-1", "mydb", null));
+    }
+
+    @Test
+    void createDbInstanceRefusesGroupsThatDoNotExistAndKeepsNothing() {
+        anotherVpc();
+
+        AwsException refused = assertThrows(AwsException.class,
+                () -> createInstanceWithGroups(null, List.of("sg-first", "sg-missing", "sg-gone")));
+
+        assertEquals("InvalidParameterValue", refused.getErrorCode());
+        assertEquals(400, refused.getHttpStatus());
+        assertEquals("Invalid security group , groupId= sg-missing, sg-gone, groupName=.", refused.getMessage());
+        assertThrows(AwsException.class, () -> rdsService.getDbInstance("mydb"));
+        verify(containerManager, never()).tryStart(any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+        assertEquals(7000, createInstanceWithGroups(null, List.of("sg-first")).getEndpoint().port(),
+                "the refused create gave its proxy port back");
+    }
+
+    @Test
+    void createDbInstanceRefusesAGroupOutsideTheVpcOfItsSubnetGroup() {
+        anotherVpc();
+
+        AwsException refused = assertThrows(AwsException.class,
+                () -> createInstanceWithGroups("app-subnets", List.of("sg-app", "sg-first")));
+
+        assertEquals("InvalidParameterCombination", refused.getErrorCode());
+        assertEquals(400, refused.getHttpStatus());
+        assertEquals("The DB instance and EC2 security group are in different VPCs. The DB instance is in vpc-app"
+                + " and the EC2 security group is in vpc-default", refused.getMessage());
+        assertThrows(AwsException.class, () -> rdsService.getDbInstance("mydb"));
+    }
+
+    @Test
+    void modifyDbInstanceRefusesAMissingGroupOrOneOfAnotherVpcAndKeepsTheGroups() {
+        instanceBesideAnotherVpc();
+
+        assertEquals("InvalidParameterValue", assertThrows(AwsException.class,
+                () -> rdsService.modifyDbInstance("mydb", null, null, null, List.of("sg-missing"))).getErrorCode());
+        assertEquals("InvalidParameterCombination", assertThrows(AwsException.class,
+                () -> rdsService.modifyDbInstance("mydb", null, null, null, List.of("sg-app"))).getErrorCode());
+
+        assertEquals(List.of("sg-first"), rdsService.getDbInstance("mydb").getVpcSecurityGroupIds());
+    }
+
+    @Test
+    void modifyDbInstanceChecksTheGroupsAgainstTheVpcOfANewSubnetGroup() {
+        instanceBesideAnotherVpc();
+
+        assertEquals("InvalidParameterCombination", assertThrows(AwsException.class,
+                () -> rdsService.modifyDbInstance("mydb", null, null, "app-subnets", List.of("sg-first"))).getErrorCode());
+        assertEquals("default", rdsService.getDbInstance("mydb").getDbSubnetGroupName());
+
+        rdsService.modifyDbInstance("mydb", null, null, "app-subnets", List.of("sg-app"));
+        assertEquals("vpc-app", rdsService.getDbInstance("mydb").getVpcId());
+        // The instance is in vpc-app now, so a later change of the groups alone is checked against it.
+        assertEquals(List.of("sg-app-second"), rdsService.modifyDbInstance("mydb", null, null, null,
+                List.of("sg-app-second")).getVpcSecurityGroupIds());
+    }
+
+    @Test
+    void cloudFormationsGroupChangeIsCheckedLikeModifyDbInstance() {
+        instanceBesideAnotherVpc();
+
+        assertEquals("InvalidParameterValue", assertThrows(AwsException.class,
+                () -> rdsService.setDbInstanceVpcSecurityGroups("us-east-1", "mydb", List.of("sg-missing")))
+                .getErrorCode());
+        assertEquals("InvalidParameterCombination", assertThrows(AwsException.class,
+                () -> rdsService.setDbInstanceVpcSecurityGroups("us-east-1", "mydb", List.of("sg-app")))
+                .getErrorCode());
+
+        assertEquals(List.of("sg-first"), rdsService.getDbInstance("mydb").getVpcSecurityGroupIds());
+    }
+
+    @Test
+    void cloudFormationChecksAndDefaultsTheGroupsForTheVpcItsUpdateLeavesTheInstanceIn() {
+        instanceBesideAnotherVpc();
+
+        assertEquals("InvalidParameterCombination", assertThrows(AwsException.class,
+                () -> rdsService.requireVpcSecurityGroupsFit("us-east-1", "mydb", "app-subnets", List.of("sg-first")))
+                .getErrorCode());
+        assertEquals("InvalidParameterCombination", assertThrows(AwsException.class,
+                () -> rdsService.requireVpcSecurityGroupsFit("us-east-1", "mydb", null, List.of("sg-app")))
+                .getErrorCode());
+        rdsService.requireVpcSecurityGroupsFit("us-east-1", "mydb", "app-subnets", List.of("sg-app"));
+        assertEquals(List.of("sg-app-default"),
+                rdsService.defaultVpcSecurityGroupIds("us-east-1", "mydb", "app-subnets"));
+
+        assertEquals("default", rdsService.getDbInstance("mydb").getDbSubnetGroupName(), "neither moves the instance");
+    }
+
+    @Test
+    void aStandaloneInstanceThatNamesNoGroupsGetsItsVpcsDefaultGroupAndAClusterMemberIsOnlyShownOnIt() {
+        // A cluster member's groups are its cluster's, which Floci does not keep.
+        vpcDefaultGroup("vpc-default", "sg-default");
+        rdsService.createDbCluster("groups-cluster", "aurora-postgresql", "16.3",
+                "admin", "password", "dbname", false, null);
+
+        assertEquals(List.of("sg-default"), createInstanceWithGroups(null, List.of()).getVpcSecurityGroupIds());
+        DbInstance member = createMember(rdsService, "member", "db.r5.large", "groups-cluster");
+        assertEquals(List.of(), member.getVpcSecurityGroupIds());
+        assertEquals(List.of("sg-default"), rdsService.defaultVpcSecurityGroupIds(member));
+    }
+
+    @Test
+    void anInstanceStoredWithoutGroupsIsOnItsVpcsDefaultGroupWhileThatVpcIsThere() {
+        vpcDefaultGroup("vpc-default", "sg-default");
+        when(ec2Service.defaultSecurityGroupOf("us-east-1", "vpc-gone"))
+                .thenThrow(new AwsException("InvalidVpcID.NotFound", "The vpc ID 'vpc-gone' does not exist", 400));
+        DbInstance stored = persistedInstance("stored", "000000000000", "password", 5432);
+
+        assertEquals(List.of(), rdsService.defaultVpcSecurityGroupIds(stored), "no VPC recorded");
+        stored.setVpcId("vpc-default");
+        assertEquals(List.of("sg-default"), rdsService.defaultVpcSecurityGroupIds(stored));
+        stored.setVpcId("vpc-gone");
+        assertEquals(List.of(), rdsService.defaultVpcSecurityGroupIds(stored));
+    }
+
+    @Test
+    void aReplicaInAnotherVpcGetsThatVpcsDefaultGroupAndOneInTheSourcesVpcItsGroups() {
+        instanceBesideAnotherVpc();
+        String source = "arn:aws:rds:us-east-1:123456789012:db:mydb";
+
+        assertEquals(List.of("sg-app-default"), rdsService.createDbInstanceReadReplica(
+                replicaRequest("app-replica", source, "app-subnets"), null).getVpcSecurityGroupIds());
+        assertEquals(List.of("sg-first"), rdsService.createDbInstanceReadReplica(
+                replicaRequest("default-replica", source, "default"), null).getVpcSecurityGroupIds());
+    }
+
+    @Test
+    void aMoveToAnotherVpcWithoutGroupsPutsTheInstanceOnThatVpcsDefaultGroup() {
+        instanceBesideAnotherVpc();
+
+        assertEquals(List.of("sg-app-default"), rdsService.modifyDbInstance("mydb", null, null, "app-subnets", null)
+                .getVpcSecurityGroupIds());
+
+        // A subnet group of the VPC the instance is already in keeps its groups.
+        rdsService.modifyDbInstance("mydb", null, null, null, List.of("sg-app"));
+        assertEquals(List.of("sg-app"), rdsService.modifyDbInstance("mydb", null, null, "app-subnets", null)
+                .getVpcSecurityGroupIds());
+    }
+
+    @Test
+    void clusterCreatedWithNoGroupsGetsTheVpcDefaultAndModifyOnlyStoresWhatItNames() {
         SecurityGroup defaultGroup = new SecurityGroup();
         defaultGroup.setGroupId("sg-default");
-        when(ec2Service.defaultSecurityGroupOf("us-east-1", rdsService.getDbInstance("mydb").getVpcId()))
-                .thenReturn(Optional.of(defaultGroup));
-        assertEquals(List.of("sg-default"), rdsService.defaultVpcSecurityGroupIds("us-east-1", "mydb"));
+        when(ec2Service.defaultSecurityGroupOf(eq("us-east-1"), any())).thenReturn(Optional.of(defaultGroup));
+        DbCluster created = rdsService.createDbCluster("sg-cluster", "aurora-postgresql", null,
+                "admin", "password", "dbname", false, null);
+        assertEquals(List.of("sg-default"), created.getVpcSecurityGroupIds());
+
+        // an unrelated Modify leaves a null-groups request alone
+        assertEquals(List.of("sg-default"), rdsService.setDbClusterRequestSettings(
+                "sg-cluster", "us-east-1", null, null, null).getVpcSecurityGroupIds());
+        rdsService.setDbClusterRequestSettings("sg-cluster", "us-east-1", List.of(), null, null);
+        assertEquals(List.of(), rdsService.getDbCluster("sg-cluster").getVpcSecurityGroupIds());
+        // ... and does not re-assign the default to a cluster stored with no groups
+        rdsService.setDbClusterRequestSettings("sg-cluster", "us-east-1", null, null, null);
+        assertEquals(List.of(), rdsService.getDbCluster("sg-cluster").getVpcSecurityGroupIds());
+    }
+
+    @Test
+    void restoredAndGlobalMemberClustersGetTheVpcDefaultGroup() {
+        SecurityGroup defaultGroup = new SecurityGroup();
+        defaultGroup.setGroupId("sg-default");
+        when(ec2Service.defaultSecurityGroupOf(eq("us-east-1"), any())).thenReturn(Optional.of(defaultGroup));
+
+        clusterSnapshotOfNewCluster("csnap");
+        assertEquals(List.of("sg-default"), rdsService.restoreDbClusterFromSnapshot("restored-sg", "csnap",
+                "aurora-postgresql", null, null, null, null, null, null, null, null, false, null, "us-east-1")
+                .getVpcSecurityGroupIds());
+
+        rdsService.createGlobalCluster("sg-global", null, "aurora-postgresql", "16.3",
+                "dbname", false, false, Map.of(), "us-east-1");
+        assertEquals(List.of("sg-default"), rdsService.createDbClusterInGlobalCluster("sg-global", "global-member",
+                "aurora-postgresql", null, "admin", "password", "dbname", false, null, null, null, false,
+                "us-east-1", null, null, null, false, null, null, false).getVpcSecurityGroupIds());
     }
 
     @Test
@@ -1666,6 +2716,232 @@ class RdsServiceTest {
 
         rdsService.deleteDbInstance("protected-db");
         assertThrows(AwsException.class, () -> rdsService.getDbInstance("protected-db"));
+    }
+
+    @Test
+    void advertiseRequestedPortReportsRequestedInstancePortAndKeepsProxyInRange() {
+        when(rdsConfig.advertiseRequestedPort()).thenReturn(true);
+
+        DbInstance instance = createInstanceWithPort("advertised", 5432);
+
+        assertEquals(5432, instance.getEndpoint().port());
+        assertTrue(instance.getProxyPort() >= 7000 && instance.getProxyPort() <= 7099);
+        assertEquals(5432, rdsService.getDbInstance("advertised").getEndpoint().port());
+    }
+
+    @Test
+    void advertiseRequestedPortReportsRequestedClusterPort() {
+        when(rdsConfig.advertiseRequestedPort()).thenReturn(true);
+
+        rdsService.createDbCluster("advertised-cluster", "aurora-mysql", "8.0", "admin", "password",
+                "dbname", false, null, null, null, false, null, null, null, null, false, null,
+                null, false, 3306);
+
+        DbCluster cluster = rdsService.getDbCluster("advertised-cluster");
+        assertEquals(3306, cluster.getEndpoint().port());
+        assertEquals(3306, cluster.getReaderEndpoint().port());
+        assertTrue(cluster.getProxyPort() >= 7000 && cluster.getProxyPort() <= 7099);
+    }
+
+    @Test
+    void requestedPortOutsideProxyRangeIsReportedAsProxyPortWhenFlagOff() {
+        DbInstance instance = createInstanceWithPort("not-advertised", 5432);
+
+        assertEquals(instance.getProxyPort(), instance.getEndpoint().port());
+    }
+
+    /** Each restore branch rebuilds the endpoint, so each one needs its own run. */
+    @ParameterizedTest
+    @CsvSource({"false,AVAILABLE", "true,AVAILABLE", "false,STOPPED"})
+    void advertisedRequestedPortSurvivesRestartThroughJsonStorage(
+            boolean mock, DbInstanceStatus status, @TempDir Path tempDir) {
+        when(rdsConfig.advertiseRequestedPort()).thenReturn(true);
+        when(rdsConfig.mock()).thenReturn(mock);
+        Path instanceFile = tempDir.resolve("instances.json");
+        Path clusterFile = tempDir.resolve("clusters.json");
+        PersistentStorage<String, DbInstance> instances =
+                new PersistentStorage<>(instanceFile, new TypeReference<Map<String, DbInstance>>() {});
+        PersistentStorage<String, DbCluster> clusters =
+                new PersistentStorage<>(clusterFile, new TypeReference<Map<String, DbCluster>>() {});
+        RdsService first = newService(containerManager, proxyManager, instances, clusters,
+                new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>());
+        first.createDbInstance("restart-instance", "postgres", "13", "admin", "password",
+                "dbname", "db.t3.micro", 20, false, null, null, null, null, false, false, null,
+                Map.of(), List.of(), null, null, true, DbInstanceSettings.defaults(), null, 5432);
+        first.createDbCluster("restart-cluster", "aurora-mysql", "8.0", "admin", "password",
+                "dbname", false, null, null, null, false, null, null, null, null, false, null,
+                null, false, 3306);
+        DbInstance instance = first.getDbInstance("restart-instance");
+        DbCluster cluster = first.getDbCluster("restart-cluster");
+        instance.setStatus(status);
+        cluster.setStatus(status);
+        if (status == DbInstanceStatus.STOPPED) {
+            // A stopped record only has its endpoint rebuilt when its port is no longer claimable,
+            // as with a record that has no port.
+            instance.setProxyPort(0);
+            cluster.setProxyPort(0);
+        }
+        instances.put("us-east-1::restart-instance", instance);
+        clusters.put("us-east-1::restart-cluster", cluster);
+
+        // Fresh storage objects read back from disk, so only what the JSON carries survives.
+        PersistentStorage<String, DbInstance> reloadedInstances =
+                new PersistentStorage<>(instanceFile, new TypeReference<Map<String, DbInstance>>() {});
+        reloadedInstances.load();
+        PersistentStorage<String, DbCluster> reloadedClusters =
+                new PersistentStorage<>(clusterFile, new TypeReference<Map<String, DbCluster>>() {});
+        reloadedClusters.load();
+        assertEquals(5432, reloadedInstances.get("us-east-1::restart-instance").orElseThrow().getRequestedPort());
+        RdsService restarted = newService(containerManager, proxyManager, reloadedInstances,
+                reloadedClusters, new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>());
+        restarted.restorePersistedRuntime();
+
+        assertEquals(5432, restarted.getDbInstance("restart-instance").getEndpoint().port());
+        assertEquals(3306, restarted.getDbCluster("restart-cluster").getEndpoint().port());
+        assertEquals(3306, restarted.getDbCluster("restart-cluster").getReaderEndpoint().port());
+    }
+
+    @Test
+    void managedSecretCarriesTheConnectablePortNotTheAdvertisedOne() {
+        when(rdsConfig.advertiseRequestedPort()).thenReturn(true);
+        SecretsManagerService secretsManager = mock(SecretsManagerService.class);
+        when(secretsManager.createSecret(any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn(new Secret());
+        RdsService service = newService(containerManager, proxyManager,
+                new InMemoryStorage<>(), new InMemoryStorage<>(),
+                new InMemoryStorage<>(), new InMemoryStorage<>(), secretsManager);
+
+        DbInstance instance = service.createDbInstance("secret-instance", "postgres", "13", "admin",
+                null, "dbname", "db.t3.micro", 20, false, null, null, null, null, false, true, null,
+                Map.of(), List.of(), null, null, true, DbInstanceSettings.defaults(), null, 5432);
+        DbCluster cluster = service.createDbCluster("secret-cluster", "aurora-mysql", "8.0", "admin",
+                null, "dbname", false, null, null, null, false, null, null, null, null, true, null,
+                null, false, 3306);
+
+        ArgumentCaptor<String> secretString = ArgumentCaptor.forClass(String.class);
+        verify(secretsManager, times(2)).createSecret(any(), secretString.capture(), any(), any(),
+                any(), any(), any(), any());
+        assertEquals(5432, instance.getEndpoint().port());
+        assertEquals(3306, cluster.getEndpoint().port());
+        assertTrue(secretString.getAllValues().get(0).contains("\"port\":" + instance.getProxyPort()));
+        assertTrue(secretString.getAllValues().get(1).contains("\"port\":" + cluster.getProxyPort()));
+    }
+
+    @Test
+    void clusterMemberReportsTheClusterRequestedPort() {
+        when(rdsConfig.advertiseRequestedPort()).thenReturn(true);
+        rdsService.createDbCluster("member-cluster", "aurora-mysql", "8.0", "admin", "password",
+                "dbname", false, null, null, null, false, null, null, null, null, false, null,
+                null, false, 3306);
+
+        DbInstance member = rdsService.createDbInstance("member", "aurora-mysql", "8.0", null, null,
+                "dbname", "db.r5.large", 20, false, null, null, "member-cluster", null, false, false,
+                null, Map.of(), List.of(), null, null, true, DbInstanceSettings.defaults(), null, null);
+
+        assertEquals(3306, member.getEndpoint().port());
+    }
+
+    @Test
+    void theAdvertisedPortFollowsTheEndpointThroughABlueGreenSwitchoverAndARestart(@TempDir Path tempDir) {
+        when(rdsConfig.advertiseRequestedPort()).thenReturn(true);
+        when(rdsConfig.mock()).thenReturn(true);
+        Path instanceFile = tempDir.resolve("instances.json");
+        PersistentStorage<String, DbInstance> instances =
+                new PersistentStorage<>(instanceFile, new TypeReference<Map<String, DbInstance>>() {});
+        RdsService service = newService(containerManager, proxyManager, instances, new InMemoryStorage<>(),
+                new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>());
+        DbInstance blue = service.createDbInstance("bg-blue", "postgres", "16.3", "admin", "password",
+                "dbname", "db.t3.micro", 20, false, null, null, null, null, false, false, null,
+                Map.of(), List.of(), null, null, true,
+                new DbInstanceSettings(null, null, 1, null, null, null), null, 5432);
+        BlueGreenDeployment deployment = service.createBlueGreenDeployment(
+                new RdsService.BlueGreenDeploymentRequest("bg", blue.getDbInstanceArn(), "17.4", null, null, null,
+                        null, null, Map.of()), "us-east-1");
+
+        service.switchoverBlueGreenDeployment(deployment.getBlueGreenDeploymentIdentifier(), null, "us-east-1");
+        assertEquals(5432, service.getDbInstance("bg-blue").getEndpoint().port());
+
+        PersistentStorage<String, DbInstance> reloaded =
+                new PersistentStorage<>(instanceFile, new TypeReference<Map<String, DbInstance>>() {});
+        reloaded.load();
+        RdsService restarted = newService(containerManager, proxyManager, reloaded, new InMemoryStorage<>(),
+                new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>());
+        restarted.restorePersistedRuntime();
+
+        DbInstance production = restarted.getDbInstance("bg-blue");
+        assertEquals("17.4", production.getEngineVersion());
+        assertEquals(5432, production.getEndpoint().port(), "the upgraded instance keeps the blue Port");
+        DbInstance retired = restarted.getDbInstance("bg-blue-old1");
+        assertEquals(retired.getProxyPort(), retired.getEndpoint().port(),
+                "the old blue keeps the endpoint green had, which asked for no Port");
+    }
+
+    @Test
+    void theConnectablePortIsTheProxysOnlyWhileTheEndpointAdvertisesTheRequestedPort() {
+        DbInstance plain = createInstanceWithPort("plain", 5432);
+        assertEquals(plain.getEndpoint().port(), rdsService.connectablePort(plain));
+
+        when(rdsConfig.advertiseRequestedPort()).thenReturn(true);
+        DbInstance advertising = createInstanceWithPort("advertising", 5432);
+        DbCluster cluster = rdsService.createDbCluster("advertising-cluster", "aurora-mysql", "8.0", "admin",
+                "password", "dbname", false, null, null, null, false, null, null, null, null, false, null,
+                null, false, 3306);
+
+        assertEquals(5432, advertising.getEndpoint().port());
+        assertEquals(advertising.getProxyPort(), rdsService.connectablePort(advertising));
+        assertEquals(3306, cluster.getEndpoint().port());
+        assertEquals(cluster.getProxyPort(), rdsService.connectablePort(cluster));
+    }
+
+    /** A stopped record keeps its proxy port across a restart, and must still follow a changed setting. */
+    @ParameterizedTest
+    @CsvSource({"true,false", "false,true"})
+    void aStoppedDatabaseFollowsTheSettingAcrossARestart(boolean before, boolean after, @TempDir Path tempDir) {
+        when(rdsConfig.advertiseRequestedPort()).thenReturn(before);
+        Path instanceFile = tempDir.resolve("instances.json");
+        Path clusterFile = tempDir.resolve("clusters.json");
+        PersistentStorage<String, DbInstance> instances =
+                new PersistentStorage<>(instanceFile, new TypeReference<Map<String, DbInstance>>() {});
+        PersistentStorage<String, DbCluster> clusters =
+                new PersistentStorage<>(clusterFile, new TypeReference<Map<String, DbCluster>>() {});
+        RdsService first = newService(containerManager, proxyManager, instances, clusters,
+                new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>());
+        DbInstance instance = first.createDbInstance("stopped-instance", "postgres", "13", "admin", "password",
+                "dbname", "db.t3.micro", 20, false, null, null, null, null, false, false, null,
+                Map.of(), List.of(), null, null, true, DbInstanceSettings.defaults(), null, 5432);
+        DbCluster cluster = first.createDbCluster("stopped-cluster", "aurora-mysql", "8.0", "admin", "password",
+                "dbname", false, null, null, null, false, null, null, null, null, false, null,
+                null, false, 3306);
+        instance.setStatus(DbInstanceStatus.STOPPED);
+        cluster.setStatus(DbInstanceStatus.STOPPED);
+        instances.put("us-east-1::stopped-instance", instance);
+        clusters.put("us-east-1::stopped-cluster", cluster);
+        int instanceProxyPort = instance.getProxyPort();
+        int clusterProxyPort = cluster.getProxyPort();
+
+        when(rdsConfig.advertiseRequestedPort()).thenReturn(after);
+        PersistentStorage<String, DbInstance> reloadedInstances =
+                new PersistentStorage<>(instanceFile, new TypeReference<Map<String, DbInstance>>() {});
+        reloadedInstances.load();
+        PersistentStorage<String, DbCluster> reloadedClusters =
+                new PersistentStorage<>(clusterFile, new TypeReference<Map<String, DbCluster>>() {});
+        reloadedClusters.load();
+        RdsService restarted = newService(containerManager, proxyManager, reloadedInstances, reloadedClusters,
+                new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>());
+        restarted.restorePersistedRuntime();
+
+        DbInstance stoppedInstance = restarted.getDbInstance("stopped-instance");
+        DbCluster stoppedCluster = restarted.getDbCluster("stopped-cluster");
+        assertEquals(instanceProxyPort, stoppedInstance.getProxyPort(), "the proxy port was reclaimed unchanged");
+        assertEquals(after ? 5432 : instanceProxyPort, stoppedInstance.getEndpoint().port());
+        assertEquals(after ? 3306 : clusterProxyPort, stoppedCluster.getEndpoint().port());
+        assertEquals(after ? 3306 : clusterProxyPort, stoppedCluster.getReaderEndpoint().port());
+    }
+
+    private DbInstance createInstanceWithPort(String id, int port) {
+        return rdsService.createDbInstance(id, "postgres", "13", "admin", "password",
+                "dbname", "db.t3.micro", 20, false, null, null, null, null, false, false, null,
+                Map.of(), List.of(), null, null, true, DbInstanceSettings.defaults(), null, port);
     }
 
     @Test
@@ -1959,7 +3235,7 @@ class RdsServiceTest {
         Path log = tempDir.resolve("member-instances.wal");
         Path retainedLog = tempDir.resolve("retained-member-instances.wal");
         TypeReference<Map<String, DbInstance>> type = new TypeReference<>() {};
-        WalStorage<String, DbInstance> wal = new WalStorage<>(snapshot, log, type, Long.MAX_VALUE);
+        WalStorage<String, DbInstance> wal = new WalStorage<>(snapshot, log, type, Long.MAX_VALUE, WalDialect.AWS_CBOR);
         wal.load();
         try {
             AccountAwareStorageBackend<DbInstance> instances =
@@ -2003,7 +3279,7 @@ class RdsServiceTest {
 
             Files.delete(log);
             Files.move(retainedLog, log);
-            WalStorage<String, DbInstance> reloaded = new WalStorage<>(snapshot, log, type, Long.MAX_VALUE);
+            WalStorage<String, DbInstance> reloaded = new WalStorage<>(snapshot, log, type, Long.MAX_VALUE, WalDialect.AWS_CBOR);
             reloaded.load();
             try {
                 DbInstance recovered = reloaded.get("123456789012/us-east-1::failed-member").orElseThrow();
@@ -2877,7 +4153,7 @@ class RdsServiceTest {
 
     @Test
     void createDbInstanceOmittedPubliclyAccessibleDefaultsFalseForNamedNonDefaultSubnetGroup() {
-        rdsService.createDbSubnetGroup("custom-subnets", "test", List.of("subnet-default-a", "subnet-default-b"));
+        rdsService.createDbSubnetGroup("custom-subnets", "test", List.of(Ec2Service.defaultSubnetId("us-east-1", "a", "000000000000"), Ec2Service.defaultSubnetId("us-east-1", "b", "000000000000")));
 
         DbInstance instance = rdsService.createDbInstance("custom-subnet-db", "postgres", "13",
                 "admin", "password", "dbname", "db.t3.micro",
@@ -3564,6 +4840,31 @@ class RdsServiceTest {
     }
 
     @Test
+    void dbProxyEndpointUsesConfiguredEndpointHostOnCreateAndRestore() {
+        DockerHostResolver dockerHostResolver = mock(DockerHostResolver.class);
+        when(dockerHostResolver.resolve()).thenReturn("floci.local");
+        when(config.services().rds().endpointHost()).thenReturn(Optional.of("db.local"));
+        StorageBackend<String, DbProxy> proxies = new InMemoryStorage<>();
+        StorageBackend<String, DbProxyTargetGroup> proxyTargetGroups = new InMemoryStorage<>();
+        RdsService service = new RdsService(containerManager, proxyManager, ec2Service, regionResolver, config,
+                new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>(),
+                new InMemoryStorage<>(), new InMemoryStorage<>(), null, dockerHostResolver,
+                proxies, proxyTargetGroups);
+
+        DbProxy created = service.createDbProxy("app-proxy", "POSTGRESQL", true, false, PROXY_ROLE_ARN,
+                PROXY_SUBNET_IDS, List.of(), PROXY_AUTH, Map.of());
+        assertEquals("db.local", created.getEndpoint());
+
+        RdsService restarted = new RdsService(containerManager, proxyManager, ec2Service, regionResolver, config,
+                new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>(),
+                new InMemoryStorage<>(), new InMemoryStorage<>(), null, dockerHostResolver,
+                proxies, proxyTargetGroups);
+        restarted.restorePersistedRuntime();
+
+        assertEquals("db.local", restarted.getDbProxy("app-proxy").getEndpoint());
+    }
+
+    @Test
     void dbInstanceEndpointUsesPublishedProxyPort() {
         CurrentContainerNetworkResolver currentContainerNetworkResolver = mock(CurrentContainerNetworkResolver.class);
         when(config.services().rds().endpointHost()).thenReturn(Optional.of("localhost"));
@@ -3747,7 +5048,7 @@ class RdsServiceTest {
         when(config.services().secretsmanager()).thenReturn(secretsConfig);
         when(secretsConfig.defaultRecoveryWindowDays()).thenReturn(30);
         SecretsManagerService secretsManager = new SecretsManagerService(
-                factory, config, regionResolver, null, new ObjectMapper(), null);
+                factory, config, regionResolver, null, JacksonConfig.jsonMapper(), null);
         RdsService service = newService(containerManager, proxyManager,
                 new InMemoryStorage<>(), new InMemoryStorage<>(),
                 new InMemoryStorage<>(), new InMemoryStorage<>(), secretsManager);
@@ -4226,7 +5527,7 @@ class RdsServiceTest {
         EmulatorConfig.SecretsManagerServiceConfig secretsConfig = mock(EmulatorConfig.SecretsManagerServiceConfig.class);
         when(config.services().secretsmanager()).thenReturn(secretsConfig);
         when(secretsConfig.defaultRecoveryWindowDays()).thenReturn(30);
-        return new SecretsManagerService(factory, config, regionResolver, null, new ObjectMapper(), null);
+        return new SecretsManagerService(factory, config, regionResolver, null, JacksonConfig.jsonMapper(), null);
     }
 
     @ParameterizedTest
@@ -4772,10 +6073,10 @@ class RdsServiceTest {
     @Test
     void dbSubnetGroupRoundTrip() {
         DbSubnetGroup group = rdsService.createDbSubnetGroup(
-                "sample-db-subnets", "test", List.of("subnet-default-a", "subnet-default-b"));
+                "sample-db-subnets", "test", List.of(Ec2Service.defaultSubnetId("us-east-1", "a", "000000000000"), Ec2Service.defaultSubnetId("us-east-1", "b", "000000000000")));
 
         assertEquals("sample-db-subnets", group.getDbSubnetGroupName());
-        assertEquals(List.of("subnet-default-a", "subnet-default-b"), group.getSubnetIds());
+        assertEquals(List.of(Ec2Service.defaultSubnetId("us-east-1", "a", "000000000000"), Ec2Service.defaultSubnetId("us-east-1", "b", "000000000000")), group.getSubnetIds());
         assertEquals(1, rdsService.listDbSubnetGroups("sample-db-subnets").size());
 
         rdsService.deleteDbSubnetGroup("sample-db-subnets");
@@ -4803,7 +6104,7 @@ class RdsServiceTest {
     @Test
     void dbSubnetGroupTagsRoundTripAndMutateByArn() {
         rdsService.createDbSubnetGroup(
-                "sample-db-subnets", "test", List.of("subnet-default-a", "subnet-default-b"));
+                "sample-db-subnets", "test", List.of(Ec2Service.defaultSubnetId("us-east-1", "a", "000000000000"), Ec2Service.defaultSubnetId("us-east-1", "b", "000000000000")));
         String arn = "arn:aws:rds:us-east-1:123456789012:subgrp:sample-db-subnets";
 
         // A subnet group with no tags must list cleanly — previously this threw DBInstanceNotFound (404)
@@ -4821,11 +6122,11 @@ class RdsServiceTest {
     @Test
     void dbSubnetGroupTagsSurviveModify() {
         rdsService.createDbSubnetGroup(
-                "sample-db-subnets", "test", List.of("subnet-default-a", "subnet-default-b"));
+                "sample-db-subnets", "test", List.of(Ec2Service.defaultSubnetId("us-east-1", "a", "000000000000"), Ec2Service.defaultSubnetId("us-east-1", "b", "000000000000")));
         String arn = "arn:aws:rds:us-east-1:123456789012:subgrp:sample-db-subnets";
         rdsService.addTagsToResource(arn, Map.of("Name", "sample-db-subnets"));
 
-        rdsService.modifyDbSubnetGroup("sample-db-subnets", List.of("subnet-default-a"));
+        rdsService.modifyDbSubnetGroup("sample-db-subnets", List.of(Ec2Service.defaultSubnetId("us-east-1", "a", "000000000000")));
 
         assertEquals(Map.of("Name", "sample-db-subnets"),
                 rdsService.listTagsForResource(arn));
@@ -4960,6 +6261,7 @@ class RdsServiceTest {
                 List.of(), List.of(), true, Map.of("env", "original")).getEventSubscriptionArn();
         assertEquals("arn:aws-cn:rds:" + region + ":123456789012:es:events", arn);
         assertEquals(Map.of("env", "original"), rdsService.listTagsForResource(arn, region));
+        assertEquals(Map.of("env", "original"), rdsService.storedTags(arn));
         rdsService.addTagsToResource(arn, Map.of("env", "changed"), region);
         assertEquals(Map.of("env", "changed"), rdsService.listTagsForResource(arn, region));
         String wrongPartition = arn.replace("arn:aws-cn:", "arn:aws:");
@@ -4972,6 +6274,7 @@ class RdsServiceTest {
         assertEquals(Map.of("env", "changed"), rdsService.listTagsForResource(arn, region));
         rdsService.removeTagsFromResource(arn, List.of("env"), region);
         assertEquals(Map.of(), rdsService.listTagsForResource(arn, region));
+        assertEquals(Map.of(), rdsService.storedTags(arn));
     }
 
     @ParameterizedTest
@@ -5911,6 +7214,71 @@ class RdsServiceTest {
         assertNotEquals(a.getEndpoint().port(), b.getEndpoint().port());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void failedStopsDoNotPublishSuccessfulLifecycleEvents(boolean cluster) {
+        String id = "failed-stop";
+        createLifecycleResource(id, cluster);
+        doThrow(new IllegalStateException("backend stop failed")).when(containerManager).stop(any());
+        assertThrows(IllegalStateException.class, () -> stopLifecycleResource(id, cluster));
+        verifyNoInteractions(eventBridgeService);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void failedStartsDoNotPublishSuccessfulLifecycleEvents(boolean cluster) {
+        String id = "failed-start";
+        createLifecycleResource(id, cluster);
+        stopLifecycleResource(id, cluster);
+        clearInvocations(eventBridgeService);
+        when(containerManager.tryStart(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenThrow(new IllegalStateException("backend start failed"));
+        assertThrows(IllegalStateException.class, () -> {
+            if (cluster) {
+                rdsService.startDbCluster(id, "us-east-1");
+            } else {
+                rdsService.startDbInstance(id);
+            }
+        });
+        verifyNoInteractions(eventBridgeService);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void lifecycleDeliveryRunsAfterReleasingResourceAndServiceLocks(boolean cluster) {
+        String id = "unlocked-delivery";
+        createLifecycleResource(id, cluster);
+        Object resource = cluster ? rdsService.getDbCluster(id, "us-east-1") : rdsService.getDbInstance(id);
+        doAnswer(invocation -> {
+            assertFalse(Thread.holdsLock(rdsService));
+            assertFalse(Thread.holdsLock(resource));
+            return null;
+        }).when(eventBridgeService).publishServiceEvent(anyString(), anyString(), anyString(), anyString(), anyString());
+        stopLifecycleResource(id, cluster);
+        verify(eventBridgeService, times(cluster ? 2 : 1))
+                .publishServiceEvent(eq("aws.rds"), anyString(), anyString(), anyString(), eq("us-east-1"));
+    }
+
+    private void createLifecycleResource(String id, boolean cluster) {
+        if (cluster) {
+            rdsService.createDbCluster(id, "aurora-postgresql", "16.3",
+                    "admin", "password", "dbname", false, null);
+            rdsService.createDbInstance(id + "-member", "aurora-postgresql", "16.3",
+                    null, null, null, "db.r6g.large", 20, false, null, null, id);
+        } else {
+            rdsService.createDbInstance(id, "postgres", "16", "admin", "password", "dbname",
+                    "db.t3.micro", 20, false, null, null, null);
+        }
+    }
+
+    private void stopLifecycleResource(String id, boolean cluster) {
+        if (cluster) {
+            rdsService.stopDbCluster(id, "us-east-1");
+        } else {
+            rdsService.stopDbInstance(id, null);
+        }
+    }
+
     @Test
     void stopAndStartDbInstanceReleaseAndRestoreTheContainerOnTheSameVolume() {
         DbInstance created = rdsService.createDbInstance("standalone", "postgres", "16",
@@ -5969,7 +7337,7 @@ class RdsServiceTest {
 
         AwsException clusterFault = assertThrows(AwsException.class, () -> rdsService.restoreDbClusterToPointInTime(
                 "pitr-cluster-target", "pitr-cluster", null, null, null, true,
-                null, null, null, null, null, Map.of(), "us-east-1"));
+                null, null, null, null, null, false, Map.of(), "us-east-1"));
         assertEquals("InvalidDBClusterStateFault", clusterFault.getErrorCode());
         assertEquals("DBClusterNotFoundFault", assertThrows(AwsException.class,
                 () -> rdsService.getDbCluster("pitr-cluster-target")).getErrorCode());
@@ -6453,7 +7821,7 @@ class RdsServiceTest {
                 new InMemoryStorage<>();
         DbSubnetGroup subnetGroup = new DbSubnetGroup(
                 "legacy-subnets", "legacy", "vpc-default", PROXY_SUBNET_IDS,
-                Map.of("subnet-default-a", "us-east-1a", "subnet-default-b", "us-east-1b"));
+                Map.of(Ec2Service.defaultSubnetId("us-east-1", "a", "000000000000"), "us-east-1a", Ec2Service.defaultSubnetId("us-east-1", "b", "000000000000"), "us-east-1b"));
         subnetGroup.setDbSubnetGroupArn(
                 "arn:aws:rds:us-east-1:" + accountId + ":subgrp:legacy-subnets");
         rawSubnetGroups.put("legacy-subnets", subnetGroup);
@@ -6553,10 +7921,10 @@ class RdsServiceTest {
 
     @Test
     void createDbSubnetGroupRejectsDuplicateWithModelCode() {
-        rdsService.createDbSubnetGroup("my-subnet-group", "desc", List.of("subnet-default-a", "subnet-default-b"));
+        rdsService.createDbSubnetGroup("my-subnet-group", "desc", List.of(Ec2Service.defaultSubnetId("us-east-1", "a", "000000000000"), Ec2Service.defaultSubnetId("us-east-1", "b", "000000000000")));
 
         AwsException exception = assertThrows(AwsException.class, () ->
-                rdsService.createDbSubnetGroup("my-subnet-group", "desc", List.of("subnet-default-a", "subnet-default-b")));
+                rdsService.createDbSubnetGroup("my-subnet-group", "desc", List.of(Ec2Service.defaultSubnetId("us-east-1", "a", "000000000000"), Ec2Service.defaultSubnetId("us-east-1", "b", "000000000000"))));
 
         assertEquals("DBSubnetGroupAlreadyExists", exception.getErrorCode());
     }
@@ -6564,7 +7932,7 @@ class RdsServiceTest {
     @Test
     void createDbSubnetGroupPopulatesArn() {
         DbSubnetGroup group = rdsService.createDbSubnetGroup("my-subnet-group", "desc",
-                List.of("subnet-default-a", "subnet-default-b"));
+                List.of(Ec2Service.defaultSubnetId("us-east-1", "a", "000000000000"), Ec2Service.defaultSubnetId("us-east-1", "b", "000000000000")));
 
         assertEquals("arn:aws:rds:us-east-1:123456789012:subgrp:my-subnet-group", group.getDbSubnetGroupArn());
     }
@@ -6618,6 +7986,232 @@ class RdsServiceTest {
     }
 
     @Test
+    void modifyMultiAzSubnetGroupRejectsInsufficientCoverageBeforeAnyMutation() {
+        DbInstance instance = rdsService.createDbInstance("multi-az", "postgres", "13",
+                "admin", "password", "dbname", "db.t3.micro",
+                20, false, null, null, null, null, true);
+        String primary = instance.getAvailabilityZone();
+        String subnetId = defaultSubnets().stream().filter(subnet -> primary.equals(subnet.getAvailabilityZone()))
+                .findFirst().orElseThrow().getSubnetId();
+        rdsService.createDbSubnetGroup("single-zone", "desc", List.of(subnetId));
+        Map<String, String> before = Map.copyOf(instance.getSubnetAvailabilityZones());
+        String standby = rdsService.standbyAvailabilityZone(instance);
+
+        AwsException refused = assertThrows(AwsException.class,
+                () -> rdsService.modifyDbInstance("multi-az", "changed-password", true, "single-zone"));
+
+        assertEquals("InvalidVPCNetworkStateFault", refused.getErrorCode());
+        assertEquals(400, refused.getHttpStatus());
+        assertEquals("default", instance.getDbSubnetGroupName());
+        assertEquals(before, instance.getSubnetAvailabilityZones());
+        assertEquals(standby, rdsService.standbyAvailabilityZone(instance));
+        assertEquals("password", instance.getMasterPassword());
+        assertFalse(instance.isIamDatabaseAuthenticationEnabled());
+        verify(containerManager, never()).rotateMasterPassword(any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void modifyMultiAzSubnetGroupAcceptsCoverageAndUnrelatedChanges() {
+        DbInstance instance = rdsService.createDbInstance("multi-az", "postgres", "13",
+                "admin", "password", "dbname", "db.t3.micro",
+                20, false, null, null, null, null, true);
+        rdsService.createDbSubnetGroup("two-zones", "desc", defaultSubnets().stream().map(Subnet::getSubnetId).toList());
+
+        rdsService.modifyDbInstance("multi-az", null, true, "two-zones");
+        assertEquals("two-zones", instance.getDbSubnetGroupName());
+        assertNotNull(rdsService.standbyAvailabilityZone(instance));
+        assertNotEquals(instance.getAvailabilityZone(), rdsService.standbyAvailabilityZone(instance));
+        rdsService.modifyDbInstance("multi-az", null, false, null);
+        assertFalse(instance.isIamDatabaseAuthenticationEnabled());
+    }
+
+    @Test
+    void modifyMultiAzSubnetGroupRequiresTheCurrentPrimaryZone() {
+        DbInstance instance = rdsService.createDbInstance("multi-az", "postgres", "13",
+                "admin", "password", "dbname", "db.t3.micro",
+                20, false, null, null, null, null, true);
+        List<String> subnetIds = List.of("subnet-other-c", "subnet-other-d");
+        when(ec2Service.describeSubnets(eq("us-east-1"), eq(subnetIds), eq(Map.of())))
+                .thenReturn(List.of(subnet(subnetIds.getFirst(), instance.getVpcId(), "us-east-1c"),
+                        subnet(subnetIds.getLast(), instance.getVpcId(), "us-east-1d")));
+        rdsService.createDbSubnetGroup("other-zones", "desc", subnetIds);
+
+        assertEquals("InvalidVPCNetworkStateFault", assertThrows(AwsException.class,
+                () -> rdsService.modifyDbInstance("multi-az", null, null, "other-zones")).getErrorCode());
+        assertEquals("default", instance.getDbSubnetGroupName());
+        assertNotNull(rdsService.standbyAvailabilityZone(instance));
+    }
+
+    @Test
+    void modifySingleAzSubnetGroupStillAcceptsOneZone() {
+        DbInstance instance = rdsService.createDbInstance("single-az", "postgres", "13",
+                "admin", "password", "dbname", "db.t3.micro",
+                20, false, null, null, null, null, false);
+        String primarySubnet = defaultSubnets().stream()
+                .filter(subnet -> instance.getAvailabilityZone().equals(subnet.getAvailabilityZone()))
+                .findFirst().orElseThrow().getSubnetId();
+        rdsService.createDbSubnetGroup("single-zone", "desc", List.of(primarySubnet));
+
+        rdsService.modifyDbInstance("single-az", null, true, "single-zone");
+
+        assertEquals("single-zone", instance.getDbSubnetGroupName());
+        assertTrue(instance.isIamDatabaseAuthenticationEnabled());
+        assertNull(rdsService.standbyAvailabilityZone(instance));
+    }
+
+    @Test
+    void modifySubnetGroupRejectsRemovingTheMultiAzStandby() {
+        DbInstance instance = subnetGroupInstance(true);
+        DbSubnetGroup before = rdsService.getDbSubnetGroup("occupied-zones");
+        String standby = rdsService.standbyAvailabilityZone(instance);
+        List<String> remaining = before.getSubnetAvailabilityZones().entrySet().stream()
+                .filter(entry -> !standby.equals(entry.getValue())).map(Map.Entry::getKey).toList();
+
+        AwsException refused = assertThrows(AwsException.class,
+                () -> rdsService.modifyDbSubnetGroup("occupied-zones", remaining));
+
+        assertEquals("SubnetAlreadyInUse", refused.getErrorCode());
+        assertEquals(400, refused.getHttpStatus());
+        assertEquals(before.getSubnetIds(), rdsService.getDbSubnetGroup("occupied-zones").getSubnetIds());
+        assertEquals(standby, rdsService.standbyAvailabilityZone(instance));
+    }
+
+    @Test
+    void modifySubnetGroupRejectsRemovingTheSingleAzPrimary() {
+        DbInstance instance = subnetGroupInstance(false);
+        DbSubnetGroup before = rdsService.getDbSubnetGroup("occupied-zones");
+        List<String> remaining = before.getSubnetAvailabilityZones().entrySet().stream()
+                .filter(entry -> !instance.getAvailabilityZone().equals(entry.getValue()))
+                .map(Map.Entry::getKey).toList();
+
+        assertEquals("SubnetAlreadyInUse", assertThrows(AwsException.class,
+                () -> rdsService.modifyDbSubnetGroup("occupied-zones", remaining)).getErrorCode());
+        assertEquals(before.getSubnetIds(), rdsService.getDbSubnetGroup("occupied-zones").getSubnetIds());
+    }
+
+    @Test
+    void modifySubnetGroupAllowsRemovingAnUnusedZone() {
+        DbInstance instance = subnetGroupInstance(true);
+        DbSubnetGroup before = rdsService.getDbSubnetGroup("occupied-zones");
+        String standby = rdsService.standbyAvailabilityZone(instance);
+        List<String> occupied = before.getSubnetAvailabilityZones().entrySet().stream()
+                .filter(entry -> instance.getAvailabilityZone().equals(entry.getValue())
+                        || standby.equals(entry.getValue())).map(Map.Entry::getKey).toList();
+
+        DbSubnetGroup changed = rdsService.modifyDbSubnetGroup("occupied-zones", occupied);
+
+        assertEquals(2, changed.getSubnetIds().size());
+        assertEquals(occupied, changed.getSubnetIds());
+        assertEquals(standby, rdsService.standbyAvailabilityZone(instance));
+    }
+
+    @Test
+    void modifySingleAzSubnetGroupRejectsMissingPrimaryBeforeAnyMutation() {
+        DbInstance instance = subnetGroupInstance(false);
+        DbSubnetGroup before = rdsService.getDbSubnetGroup("occupied-zones");
+        List<String> otherZones = before.getSubnetAvailabilityZones().entrySet().stream()
+                .filter(entry -> !instance.getAvailabilityZone().equals(entry.getValue()))
+                .map(Map.Entry::getKey).toList();
+        rdsService.createDbSubnetGroup("other-zones", "desc", otherZones);
+
+        AwsException refused = assertThrows(AwsException.class,
+                () -> rdsService.modifyDbInstance("occupied-db", "changed-password", true, "other-zones"));
+
+        assertEquals("InvalidVPCNetworkStateFault", refused.getErrorCode());
+        assertEquals("occupied-zones", instance.getDbSubnetGroupName());
+        assertEquals(before.getSubnetAvailabilityZones(), instance.getSubnetAvailabilityZones());
+        assertEquals("password", instance.getMasterPassword());
+        assertFalse(instance.isIamDatabaseAuthenticationEnabled());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void modifySubnetGroupAllowsSafeEditsWithAnAlreadyMissingStandby(boolean addSubnet) {
+        DbInstance instance = subnetGroupInstance(true);
+        DbSubnetGroup existing = rdsService.getDbSubnetGroup("occupied-zones");
+        String standby = rdsService.standbyAvailabilityZone(instance);
+        Map<String, String> legacyZones = new LinkedHashMap<>(existing.getSubnetAvailabilityZones());
+        legacyZones.values().removeIf(standby::equals);
+        existing.setSubnetAvailabilityZones(legacyZones);
+        existing.setSubnetIds(new ArrayList<>(legacyZones.keySet()));
+        String primarySubnet = legacyZones.entrySet().stream()
+                .filter(entry -> instance.getAvailabilityZone().equals(entry.getValue()))
+                .map(Map.Entry::getKey).findFirst().orElseThrow();
+        List<String> requested = new ArrayList<>(addSubnet ? legacyZones.keySet() : List.of(primarySubnet));
+        if (addSubnet) {
+            requested.add("subnet-placement-d");
+        }
+        when(ec2Service.describeSubnets(eq("us-east-1"), eq(requested), eq(Map.of())))
+                .thenReturn(requested.stream().map(id -> subnet(id, "vpc-default",
+                        "us-east-1" + id.charAt(id.length() - 1))).toList());
+
+        DbSubnetGroup changed = rdsService.modifyDbSubnetGroup("occupied-zones", requested);
+
+        assertEquals(requested, changed.getSubnetIds());
+        assertEquals(standby, rdsService.standbyAvailabilityZone(instance));
+        assertEquals("occupied-zones", instance.getDbSubnetGroupName());
+    }
+
+    @Test
+    void subnetEditAndInstanceMoveCannotCommitIncompatiblePlacement() throws Exception {
+        ParkingStore<DbSubnetGroup> groups = new ParkingStore<>();
+        RdsService service = newService(containerManager, proxyManager, new InMemoryStorage<>(),
+                new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>(), groups);
+        DbInstance instance = service.createDbInstance("moving-db", "postgres", "13", "admin", "password",
+                "dbname", "db.t3.micro", 20, false, null, null, null, null, false);
+        List<Subnet> subnets = List.of(subnet("subnet-move-a", instance.getVpcId(), instance.getAvailabilityZone()),
+                subnet("subnet-move-c", instance.getVpcId(), "us-east-1c"),
+                subnet("subnet-move-d", instance.getVpcId(), "us-east-1d"));
+        when(ec2Service.describeSubnets(eq("us-east-1"), anyList(), eq(Map.of())))
+                .thenAnswer(invocation -> {
+                    List<String> ids = invocation.getArgument(1);
+                    return subnets.stream().filter(value -> ids.contains(value.getSubnetId())).toList();
+                });
+        service.createDbSubnetGroup("moving-target", "desc", subnets.stream().map(Subnet::getSubnetId).toList());
+        groups.parkNextWrite();
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        AtomicReference<Thread> movingThread = new AtomicReference<>();
+        try {
+            Future<DbSubnetGroup> edit = workers.submit(() -> service.modifyDbSubnetGroup("moving-target",
+                    List.of("subnet-move-c", "subnet-move-d")));
+            assertTrue(groups.awaitParked());
+            Future<String> move = workers.submit(() -> {
+                movingThread.set(Thread.currentThread());
+                try {
+                    service.modifyDbInstance("moving-db", null, null, "moving-target");
+                    return "accepted";
+                } catch (AwsException expected) {
+                    return expected.getErrorCode();
+                }
+            });
+            awaitBlockedOrDone(movingThread, move);
+            groups.release();
+
+            assertEquals(List.of("subnet-move-c", "subnet-move-d"), edit.get(5, TimeUnit.SECONDS).getSubnetIds());
+            assertEquals("InvalidVPCNetworkStateFault", move.get(5, TimeUnit.SECONDS));
+            assertEquals("default", instance.getDbSubnetGroupName());
+        } finally {
+            groups.release();
+            workers.shutdownNow();
+            assertTrue(workers.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    private DbInstance subnetGroupInstance(boolean multiAz) {
+        List<Subnet> subnets = List.of(subnet("subnet-placement-a", "vpc-default", "us-east-1a"),
+                subnet("subnet-placement-b", "vpc-default", "us-east-1b"),
+                subnet("subnet-placement-c", "vpc-default", "us-east-1c"));
+        when(ec2Service.describeSubnets(eq("us-east-1"), anyList(), eq(Map.of())))
+                .thenAnswer(invocation -> {
+                    List<String> ids = invocation.getArgument(1);
+                    return subnets.stream().filter(value -> ids.contains(value.getSubnetId())).toList();
+                });
+        rdsService.createDbSubnetGroup("occupied-zones", "desc", subnets.stream().map(Subnet::getSubnetId).toList());
+        return rdsService.createDbInstance("occupied-db", "postgres", "13", "admin", "password",
+                "dbname", "db.t3.micro", 20, false, null, "occupied-zones", null, null, multiAz);
+    }
+
+    @Test
     void createDbClusterRejectsAvailabilityZoneWhenMultiAzEnabled() {
         AwsException exception = assertThrows(AwsException.class, () ->
                 rdsService.createDbCluster("cluster1", "postgres", "13",
@@ -6630,7 +8224,7 @@ class RdsServiceTest {
 
     @Test
     void resolveDbSubnetGroupViewReturnsStoredCustomGroup() {
-        rdsService.createDbSubnetGroup("my-subnet-group", "desc", List.of("subnet-default-a", "subnet-default-b"));
+        rdsService.createDbSubnetGroup("my-subnet-group", "desc", List.of(Ec2Service.defaultSubnetId("us-east-1", "a", "000000000000"), Ec2Service.defaultSubnetId("us-east-1", "b", "000000000000")));
 
         DbSubnetGroup group = rdsService.resolveDbSubnetGroupView("my-subnet-group");
 
@@ -7055,6 +8649,64 @@ class RdsServiceTest {
     }
 
     @Test
+    void anEncryptedInstanceCreatedWithoutAKeyIsEncryptedWithTheDefaultRdsKey() {
+        DbInstance instance = rdsService.beginCreateDbInstance("default-key", "postgres", "13",
+                "admin", "password", "dbname", "db.t3.micro",
+                20, false, null, null, null, null, false, false, null,
+                Map.of(), List.of(), null, null, true,
+                new DbInstanceSettings(true, null, null, null, null, null), null, null, null);
+
+        assertTrue(instance.isStorageEncrypted());
+        assertEquals("arn:aws:kms:us-east-1:123456789012:key/rds", instance.getKmsKeyId());
+        assertEquals("arn:aws:kms:us-east-1:123456789012:key/rds",
+                rdsService.getDbInstance("default-key").getKmsKeyId());
+    }
+
+    @Test
+    void anEncryptedInstanceCreatedOutsideTheApiRequestGetsNoDefaultKey() {
+        // CloudFormation and read replicas create through the plain entry point and keep their own key rules
+        DbInstance instance = rdsService.createDbInstance("no-default", "postgres", "13",
+                "admin", "password", "dbname", "db.t3.micro",
+                20, false, null, null, null, null, false, false, null,
+                Map.of(), List.of(), null, null, true,
+                new DbInstanceSettings(true, null, null, null, null, null));
+
+        assertTrue(instance.isStorageEncrypted());
+        assertNull(instance.getKmsKeyId());
+        verify(kmsService, never()).describeKey(eq("alias/aws/rds"), any());
+    }
+
+    @Test
+    void anUnencryptedInstanceHasNoKmsKeyAndTheDefaultKeyIsNotLookedUp() {
+        DbInstance instance = rdsService.beginCreateDbInstance("plain", "postgres", "13",
+                "admin", "password", "dbname", "db.t3.micro",
+                20, false, null, null, null, null, false, false, null,
+                Map.of(), List.of(), null, null, true,
+                new DbInstanceSettings(null, null, null, null, null, null), null, null, null);
+
+        assertFalse(instance.isStorageEncrypted());
+        assertNull(instance.getKmsKeyId());
+        verify(kmsService, never()).describeKey(eq("alias/aws/rds"), any());
+    }
+
+    @Test
+    void aGivenKmsKeyIsKeptAndTheDefaultKeyIsNotLookedUp() {
+        String given = "arn:aws:kms:us-east-1:123456789012:key/given";
+        KmsKey key = new KmsKey();
+        key.setArn(given);
+        doReturn(key).when(kmsService).describeKey(given, "us-east-1");
+
+        DbInstance instance = rdsService.beginCreateDbInstance("own-key", "postgres", "13",
+                "admin", "password", "dbname", "db.t3.micro",
+                20, false, null, null, null, null, false, false, null,
+                Map.of(), List.of(), null, null, true,
+                new DbInstanceSettings(true, given, null, null, null, null), null, null, null);
+
+        assertEquals(given, instance.getKmsKeyId());
+        verify(kmsService, never()).describeKey(eq("alias/aws/rds"), any());
+    }
+
+    @Test
     void deleteDbSnapshotReturnsDeletedSnapshotAndRemovesItsData() {
         rdsService.createDbInstance("mydb", "postgres", "13",
                 "admin", "password", "dbname", "db.t3.micro",
@@ -7283,9 +8935,28 @@ class RdsServiceTest {
 
         assertEquals("14", modified.getEngineVersion());
         assertEquals("new-options", modified.getOptionGroupName());
-        AwsException missingChange = assertThrows(AwsException.class, () ->
-                rdsService.modifyDbSnapshot("mysnap", null, null, "us-east-1"));
-        assertEquals("InvalidParameterCombination", missingChange.getErrorCode());
+    }
+
+    @Test
+    void modifyDbSnapshotNamingNothingReturnsTheSnapshotUnchanged() {
+        rdsService.createDbInstance("mydb", "postgres", "13",
+                "admin", "password", "dbname", "db.t3.micro",
+                20, false, null, null, null, null, false);
+        when(containerManager.createPostgresSnapshot(any(), eq("admin"))).thenReturn("MOCK_DUMP_DATA");
+        rdsService.createDbSnapshot("mysnap", "mydb");
+        rdsService.modifyDbSnapshot("mysnap", "14", "new-options", "us-east-1");
+
+        DbSnapshot unchanged = rdsService.modifyDbSnapshot("mysnap", null, null, "us-east-1");
+
+        assertEquals("mysnap", unchanged.getDbSnapshotIdentifier());
+        assertEquals("14", unchanged.getEngineVersion());
+        assertEquals("new-options", unchanged.getOptionGroupName());
+        DbSnapshot stored = rdsService.describeDbSnapshots("mysnap", null, "us-east-1").iterator().next();
+        assertEquals("14", stored.getEngineVersion());
+        assertEquals("new-options", stored.getOptionGroupName());
+        AwsException missing = assertThrows(AwsException.class, () ->
+                rdsService.modifyDbSnapshot("no-such-snap", null, null, "us-east-1"));
+        assertEquals("DBSnapshotNotFound", missing.getErrorCode());
     }
 
     @Test
@@ -7379,6 +9050,47 @@ class RdsServiceTest {
         return rdsService.createDbClusterSnapshot(snapshotId, "aurora-cluster", Map.of("owner", "platform"));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void clusterSnapshotCopyRefusesMissingDataWithoutCreatingATarget(boolean mockMode) {
+        when(rdsConfig.mock()).thenReturn(mockMode);
+        Map<String, StorageBackend<String, ?>> stores = new HashMap<>();
+        StorageFactory factory = mock(StorageFactory.class);
+        when(factory.create(eq("rds"), any(), any())).thenAnswer(invocation -> stores.computeIfAbsent(
+                invocation.getArgument(1), name -> AccountAwareStorageBackend.inMemory("123456789012")));
+        RdsService service = new RdsService(containerManager, proxyManager, ec2Service, regionResolver, config,
+                factory, null, null, null, null, kmsService, null);
+        service.createDbCluster("copy-source", "aurora-postgresql", "16.3",
+                "admin", "password", "dbname", false, null);
+        when(containerManager.createPostgresSnapshot(any(), eq("admin"))).thenReturn("CLUSTER_DUMP");
+        DbClusterSnapshot source = service.createDbClusterSnapshot("source-snapshot", "copy-source", Map.of());
+        stores.get("rds-snapshot-data.json").clear();
+
+        AwsException failure = assertThrows(AwsException.class, () ->
+                service.copyDbClusterSnapshot(source.getDbClusterSnapshotArn(), "target-snapshot", false, null));
+
+        assertEquals("DBClusterSnapshotNotFoundFault", failure.getErrorCode());
+        assertEquals(404, failure.getHttpStatus());
+        assertEquals(1, service.describeDbClusterSnapshots("source-snapshot", null, null).size());
+        assertEquals("DBClusterSnapshotNotFoundFault", assertThrows(AwsException.class, () ->
+                service.describeDbClusterSnapshots("target-snapshot", null, null)).getErrorCode());
+        assertTrue(stores.get("rds-snapshot-data.json").scan(key -> true).isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "CLUSTER_DUMP"})
+    void clusterSnapshotCopyPreservesPresentDataIncludingEmptyPayloads(String payload) {
+        rdsService.createDbCluster("copy-source", "aurora-postgresql", "16.3",
+                "admin", "password", "dbname", false, null);
+        when(containerManager.createPostgresSnapshot(any(), eq("admin"))).thenReturn(payload);
+        rdsService.createDbClusterSnapshot("source-snapshot", "copy-source", Map.of());
+
+        DbClusterSnapshot copy = rdsService.copyDbClusterSnapshot("source-snapshot", "target-snapshot", false, null);
+
+        assertEquals("available", copy.getStatus());
+        assertEquals(payload, rdsService.snapshotExportSource(copy.getDbClusterSnapshotArn(), "us-east-1").sqlDump());
+    }
+
     @Test
     void createDbClusterSnapshotRecordsTheClusterAndItsData() {
         DbClusterSnapshot snapshot = clusterSnapshotOfNewCluster("csnap");
@@ -7427,9 +9139,9 @@ class RdsServiceTest {
 
         DbCluster restored = "snapshot".equals(path)
                 ? rdsService.restoreDbClusterFromSnapshot("iam-restored", "iam-snapshot", "aurora-postgresql",
-                        null, null, null, null, null, null, requested, null, null, "us-east-1")
+                        null, null, null, null, null, null, requested, null, false, null, "us-east-1")
                 : rdsService.restoreDbClusterToPointInTime("iam-restored", "iam-source", null, null,
-                        null, true, null, null, null, requested, null, null, "us-east-1");
+                        null, true, null, null, null, requested, null, false, null, "us-east-1");
 
         assertEquals(expected, restored.isIamDatabaseAuthenticationEnabled());
         assertEquals(expected, rdsService.getDbCluster("iam-restored").isIamDatabaseAuthenticationEnabled());
@@ -7453,7 +9165,7 @@ class RdsServiceTest {
 
         // SnapshotIdentifier takes the ARN as well as the name, as aws_rds_cluster commonly passes it.
         DbCluster restored = rdsService.restoreDbClusterFromSnapshot("restored-cluster", copy.getDbClusterSnapshotArn(),
-                "aurora-postgresql", null, null, null, null, null, null, null, null, Map.of("env", "restore"), "us-east-1");
+                "aurora-postgresql", null, null, null, null, null, null, null, null, false, Map.of("env", "restore"), "us-east-1");
         assertEquals("restored-cluster", restored.getDbClusterIdentifier());
         assertEquals("admin", restored.getMasterUsername());
         assertEquals("dbname", restored.getDatabaseName());
@@ -7463,11 +9175,11 @@ class RdsServiceTest {
 
         assertEquals("InvalidParameterValue", assertThrows(AwsException.class,
                 () -> rdsService.restoreDbClusterFromSnapshot("mysql-cluster", "csnap", "aurora-mysql",
-                        null, null, null, null, null, null, null, null, null, "us-east-1")).getErrorCode());
+                        null, null, null, null, null, null, null, null, false, null, "us-east-1")).getErrorCode());
         assertEquals("DBClusterSnapshotNotFoundFault", assertThrows(AwsException.class,
                 () -> rdsService.restoreDbClusterFromSnapshot("other-cluster",
                         "arn:aws:rds:us-east-1:123456789012:cluster-snapshot:absent", "aurora-postgresql",
-                        null, null, null, null, null, null, null, null, null, "us-east-1")).getErrorCode());
+                        null, null, null, null, null, null, null, null, false, null, "us-east-1")).getErrorCode());
 
         DbClusterSnapshot deleted = rdsService.deleteDbClusterSnapshot("csnap");
         assertEquals("deleted", deleted.getStatus());
@@ -7482,12 +9194,28 @@ class RdsServiceTest {
     }
 
     @Test
+    void failedProtectedClusterRestoreLeavesNoCluster() {
+        clusterSnapshotOfNewCluster("csnap");
+        doThrow(new RuntimeException("failed restore"))
+                .when(containerManager).restorePostgresSnapshot(any(), eq("admin"), eq("CLUSTER_DUMP"));
+
+        AwsException failure = assertThrows(AwsException.class,
+                () -> rdsService.restoreDbClusterFromSnapshot("restored-cluster", "csnap", "aurora-postgresql",
+                        null, null, null, null, null, null, null, null, true, null, "us-east-1"));
+
+        assertEquals("InvalidDBClusterSnapshotStateFault", failure.getErrorCode());
+        assertEquals(0, failure.getCause().getSuppressed().length);
+        assertEquals("DBClusterNotFoundFault", assertThrows(AwsException.class,
+                () -> rdsService.getDbCluster("restored-cluster")).getErrorCode());
+    }
+
+    @Test
     void restoreClusterFromSnapshotUsesRequestedPortAndReleasesItOnDelete() {
         clusterSnapshotOfNewCluster("csnap");
 
         DbCluster restored = rdsService.restoreDbClusterFromSnapshot("restored-cluster", "csnap",
                 "aurora-postgresql", null, 7005, null, null, null, null, null, null,
-                null, "us-east-1");
+                false, null, "us-east-1");
         assertEquals(7005, restored.getEndpoint().port());
         assertEquals(7005, restored.getProxyPort());
         assertEquals(7005, rdsService.getDbCluster("restored-cluster").getEndpoint().port());
@@ -7497,23 +9225,23 @@ class RdsServiceTest {
         assertEquals("InvalidParameterValue", assertThrows(AwsException.class,
                 () -> rdsService.restoreDbClusterFromSnapshot("duplicate-port", "csnap",
                         "aurora-postgresql", null, 7005, null, null, null, null, null, null,
-                        null, "us-east-1")).getErrorCode());
+                        false, null, "us-east-1")).getErrorCode());
 
         DbCluster outsideRange = rdsService.restoreDbClusterFromSnapshot("outside-range", "csnap",
                 "aurora-postgresql", null, 5432, null, null, null, null, null, null,
-                null, "us-east-1");
+                false, null, "us-east-1");
         assertNotEquals(5432, outsideRange.getProxyPort());
         assertTrue(outsideRange.getProxyPort() >= 7000 && outsideRange.getProxyPort() <= 7099);
         assertNotEquals(restored.getProxyPort(), outsideRange.getProxyPort());
         assertEquals("InvalidParameterValue", assertThrows(AwsException.class,
                 () -> rdsService.restoreDbClusterFromSnapshot("invalid-port", "csnap",
                         "aurora-postgresql", null, 1149, null, null, null, null, null, null,
-                        null, "us-east-1")).getErrorCode());
+                        false, null, "us-east-1")).getErrorCode());
 
         rdsService.deleteDbCluster("restored-cluster");
         DbCluster reused = rdsService.restoreDbClusterFromSnapshot("reused-port", "csnap",
                 "aurora-postgresql", null, 7005, null, null, null, null, null, null,
-                null, "us-east-1");
+                false, null, "us-east-1");
         assertEquals(7005, reused.getEndpoint().port());
     }
 
@@ -7940,6 +9668,34 @@ class RdsServiceTest {
     }
 
     @Test
+    void retryOfEndpointlessInstanceAndClusterAdvertisesTheRequestedPort() {
+        when(rdsConfig.advertiseRequestedPort()).thenReturn(true);
+        InMemoryStorage<String, DbInstance> instances = new InMemoryStorage<>();
+        InMemoryStorage<String, DbCluster> clusters = new InMemoryStorage<>();
+        DbInstance instance = persistedInstance("legacy", "123456789012", "secret", 7000);
+        instance.setStatus(DbInstanceStatus.FAILED);
+        instance.setEndpoint(null);
+        instance.setProxyPort(0);
+        instance.setRequestedPort(5432);
+        instances.put("legacy", instance);
+        DbCluster cluster = persistedCluster("123456789012", "secret", 7000);
+        cluster.setStatus(DbInstanceStatus.FAILED);
+        cluster.setEndpoint(null);
+        cluster.setReaderEndpoint(null);
+        cluster.setProxyPort(0);
+        cluster.setRequestedPort(3306);
+        clusters.put("cluster1", cluster);
+        RdsContainerManager manager = mock(RdsContainerManager.class);
+        when(manager.tryStart(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn(new RdsContainerHandle("recovered-container", "arn", "legacy", "127.0.0.1", 15432));
+        RdsService service = newService(manager, mock(RdsProxyManager.class), instances, clusters,
+                new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>());
+
+        assertEquals(5432, service.ensureInstanceBackend("legacy", "us-east-1").getEndpoint().port());
+        assertEquals(3306, service.ensureClusterBackend("cluster1", "us-east-1").getEndpoint().port());
+    }
+
+    @Test
     void failedStartupBackendRetriesOnItsRetainedEndpoint() {
         InMemoryStorage<String, DbInstance> instances = new InMemoryStorage<>();
         instances.put("broken", persistedInstance("broken", "123456789012", "secret", 7000));
@@ -8345,6 +10101,46 @@ class RdsServiceTest {
         assertEquals("default", targetGroup.getTargetGroupName());
         assertTrue(targetGroup.getTargets().isEmpty());
         assertTrue(targetGroup.getTargetGroupArn().contains(":target-group:prx-tg-"));
+    }
+
+    @Test
+    void proxyAndItsTargetGroupSurviveRestartThroughJsonStorage(@TempDir Path tempDir) {
+        Path proxyFile = tempDir.resolve("rds-proxies.json");
+        Path targetGroupFile = tempDir.resolve("rds-proxy-target-groups.json");
+        TypeReference<Map<String, DbProxy>> proxyType = new TypeReference<>() {};
+        TypeReference<Map<String, DbProxyTargetGroup>> targetGroupType = new TypeReference<>() {};
+        RdsService first = proxyStoreService(regionResolver, config,
+                new PersistentStorage<>(proxyFile, proxyType),
+                new PersistentStorage<>(targetGroupFile, targetGroupType),
+                new InMemoryStorage<>(), new InMemoryStorage<>());
+        DbProxy proxy = first.createDbProxy("restart-proxy", "POSTGRESQL", true, false, PROXY_ROLE_ARN,
+                PROXY_SUBNET_IDS, List.of(), PROXY_AUTH, Map.of());
+        DbProxyTargetGroup targetGroup = first.configureDbProxyTargetGroup("restart-proxy", "default",
+                70, 30, 45, "SET search_path TO app", List.of("EXCLUDE_VARIABLE_SETS"), "us-east-1");
+
+        PersistentStorage<String, DbProxy> reloadedProxies = new PersistentStorage<>(proxyFile, proxyType);
+        reloadedProxies.load();
+        PersistentStorage<String, DbProxyTargetGroup> reloadedTargetGroups =
+                new PersistentStorage<>(targetGroupFile, targetGroupType);
+        reloadedTargetGroups.load();
+        assertEquals("restart-proxy",
+                reloadedTargetGroups.get("us-east-1::restart-proxy").orElseThrow().getDbProxyName());
+        RdsService restarted = proxyStoreService(regionResolver, config, reloadedProxies, reloadedTargetGroups,
+                new InMemoryStorage<>(), new InMemoryStorage<>());
+        restarted.restorePersistedRuntime();
+
+        DbProxy restoredProxy = restarted.getDbProxy("restart-proxy");
+        assertEquals(proxy.getDbProxyArn(), restoredProxy.getDbProxyArn());
+        assertEquals(proxy.getProxyPort(), restoredProxy.getProxyPort());
+        DbProxyTargetGroup restoredGroup =
+                restarted.describeDbProxyTargetGroups("restart-proxy").iterator().next();
+        assertEquals("restart-proxy", restoredGroup.getDbProxyName());
+        assertEquals(targetGroup.getTargetGroupArn(), restoredGroup.getTargetGroupArn());
+        assertEquals(70, restoredGroup.getMaxConnectionsPercent());
+        assertEquals(30, restoredGroup.getMaxIdleConnectionsPercent());
+        assertEquals(45, restoredGroup.getConnectionBorrowTimeout());
+        assertEquals("SET search_path TO app", restoredGroup.getInitQuery());
+        assertEquals(List.of("EXCLUDE_VARIABLE_SETS"), restoredGroup.getSessionPinningFilters());
     }
 
     @Test
@@ -9082,6 +10878,35 @@ class RdsServiceTest {
     }
 
     @Test
+    void postgresqlProxyAcceptsSessionPinningFilters() {
+        // AWS documents the filter as effective only on MySQL, not as rejected elsewhere.
+        when(config.services().rds().mock()).thenReturn(true);
+        rdsService.createDbCluster("cluster1", "aurora-postgresql", "16.3",
+                "admin", "secret", "app", false, null);
+        rdsService.createDbProxy("pg-proxy", "POSTGRESQL", true, false,
+                PROXY_ROLE_ARN, PROXY_SUBNET_IDS, List.of(), PROXY_AUTH, Map.of());
+
+        rdsService.configureDbProxyTargetGroup("pg-proxy", "default", 80, 40, 120, null,
+                List.of("EXCLUDE_VARIABLE_SETS"), "us-east-1");
+        assertEquals(List.of("EXCLUDE_VARIABLE_SETS"), rdsService
+                .describeDbProxyTargetGroups("pg-proxy").iterator().next()
+                .getSessionPinningFilters());
+
+        DbProxyTargetGroup reconciled = rdsService.reconcileDbProxyTargetGroup(
+                "pg-proxy", "default", List.of("cluster1"), List.of(),
+                80, 40, 120, null, List.of("EXCLUDE_VARIABLE_SETS"), "us-east-1");
+        assertEquals(List.of("EXCLUDE_VARIABLE_SETS"), reconciled.getSessionPinningFilters());
+
+        AwsException invalid = assertThrows(AwsException.class, () ->
+                rdsService.configureDbProxyTargetGroup("pg-proxy", "default", 80, 40, 120,
+                        null, List.of("INCLUDE_ALL"), "us-east-1"));
+        assertEquals("InvalidParameterValue", invalid.getErrorCode());
+        assertEquals(List.of("EXCLUDE_VARIABLE_SETS"), rdsService
+                .describeDbProxyTargetGroups("pg-proxy").iterator().next()
+                .getSessionPinningFilters());
+    }
+
+    @Test
     void targetGroupReconciliationValidatesBeforeMutation() {
         when(config.services().rds().mock()).thenReturn(true);
         rdsService.createDbCluster("cluster1", "aurora-postgresql", "16.3",
@@ -9094,7 +10919,7 @@ class RdsServiceTest {
         AwsException invalid = assertThrows(AwsException.class, () ->
                 rdsService.reconcileDbProxyTargetGroup(
                         "app-proxy", "default", List.of("cluster1"), List.of(),
-                        80, 40, 120, null, List.of("EXCLUDE_VARIABLE_SETS"), "us-east-1"));
+                        80, 40, 120, null, List.of("INCLUDE_ALL"), "us-east-1"));
 
         assertEquals("InvalidParameterValue", invalid.getErrorCode());
         DbProxyTargetGroup after = rdsService.describeDbProxyTargetGroups("app-proxy")
@@ -10440,8 +12265,9 @@ class RdsServiceTest {
         assertEquals("InvalidParameterValue", mismatch.getErrorCode());
     }
 
-    @Test
-    void restorePersistedRuntimeReArmsDbProxyRelayAcrossRestart() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void restorePersistedRuntimeReArmsDbProxyRelayAcrossRestart(boolean enableDsql) {
         StorageBackend<String, DbInstance> instances = new InMemoryStorage<>();
         StorageBackend<String, DbCluster> clusters = new InMemoryStorage<>();
         StorageBackend<String, DbParameterGroup> parameterGroups = new InMemoryStorage<>();
@@ -10463,6 +12289,10 @@ class RdsServiceTest {
                 PROXY_SUBNET_IDS, List.of(), PROXY_AUTH, Map.of());
         initialService.registerDbProxyTargets("app-proxy", null, List.of("cluster1"), List.of(), 0, 0);
 
+        if (enableDsql) {
+            configureDsqlPort(5432, true, false);
+        }
+
         RdsContainerManager restoredContainerManager = mock(RdsContainerManager.class);
         RdsProxyManager restoredProxyManager = mock(RdsProxyManager.class);
         when(restoredContainerManager.tryStart(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()))
@@ -10476,6 +12306,10 @@ class RdsServiceTest {
         // The proxy survives the restart and its relay is re-armed against the restored backend.
         DbProxy restored = restoredService.getDbProxy("app-proxy");
         assertEquals("app-proxy", restored.getDbProxyName());
+        assertEquals(enableDsql ? 7001 : 5432, restored.getProxyPort());
+        assertEquals(restored.getEndpointHost(), restored.getEndpoint());
+        assertEquals(restored.getProxyPort(), proxies.get("us-east-1::app-proxy").orElseThrow().getProxyPort());
+
         verify(restoredProxyManager).startProxy(eq("db-proxy:" + restored.getDbProxyArn()),
                 eq("arn:aws:rds:us-east-1:123456789012:cluster:cluster1"),
                 eq(DatabaseEngine.POSTGRES), eq(false), anyInt(), eq("127.0.0.1"), eq(15432), any(),
@@ -11087,6 +12921,28 @@ class RdsServiceTest {
         assertEquals(List.of(west), rdsService.describeEvents("eu-west-1", null, null, null, null, null));
     }
 
+    /** It used to be of every Region that asked: the Region asking was the fallback it was compared with. */
+    @ParameterizedTest
+    @ValueSource(strings = {"not-an-arn", "arn:aws:rds:eu-west-1:123456789012", "arn:aws:rds::123456789012:db:db-x"})
+    void anEventWhoseSourceArnNamesNoRegionIsOfTheDefaultRegionOnly(String sourceArn) throws Exception {
+        InMemoryStorage<String, RdsEvent> eventStore = new InMemoryStorage<>();
+        Field eventsField = RdsService.class.getDeclaredField("events");
+        eventsField.setAccessible(true);
+        eventsField.set(rdsService, eventStore);
+        Instant now = Instant.now();
+        RdsEvent malformed = new RdsEvent("malformed", "db-x", "db-instance", "created", List.of("creation"),
+                now.minusSeconds(60), sourceArn);
+        RdsEvent sourceless = new RdsEvent("sourceless", "db-y", "db-instance", "created", List.of("creation"),
+                now.minusSeconds(30), null);
+        eventStore.put(malformed.id(), malformed);
+        eventStore.put(sourceless.id(), sourceless);
+
+        assertEquals(List.of(malformed, sourceless),
+                rdsService.describeEvents("us-east-1", null, null, null, null, null));
+        assertEquals(List.of(sourceless), rdsService.describeEvents("eu-west-1", null, null, null, null, null));
+        assertEquals(List.of(sourceless), rdsService.describeEvents("ap-south-1", null, null, null, null, null));
+    }
+
     @Test
     void optionGroupsUseTheInjectedAccountAwareStorage() {
         String accountId = "123456789012";
@@ -11144,7 +13000,7 @@ class RdsServiceTest {
         return new RdsService(containerManager, proxyManager, ec2Service, regionResolver, config,
                 instances, clusters, parameterGroups, clusterParameterGroups, subnetGroups,
                 null, null, null, new InMemoryStorage<>(), new InMemoryStorage<>(),
-                new InMemoryStorage<>(), null, kmsService);
+                new InMemoryStorage<>(), null, kmsService, eventPublisher, null);
     }
 
     private RdsService newService(RdsContainerManager containerManager,
@@ -11157,7 +13013,7 @@ class RdsServiceTest {
         return new RdsService(containerManager, proxyManager, ec2Service, regionResolver, config,
                 instances, clusters, parameterGroups, clusterParameterGroups, new InMemoryStorage<>(),
                 secretsManager, null, null, new InMemoryStorage<>(), new InMemoryStorage<>(),
-                new InMemoryStorage<>(), null, kmsService);
+                new InMemoryStorage<>(), null, kmsService, eventPublisher, null);
     }
 
     private RdsService proxyStoreService(
@@ -11244,8 +13100,8 @@ class RdsServiceTest {
 
     private static List<Subnet> defaultSubnets() {
         return List.of(
-                subnet("subnet-default-a", "vpc-default", "us-east-1a"),
-                subnet("subnet-default-b", "vpc-default", "us-east-1b"));
+                subnet(Ec2Service.defaultSubnetId("us-east-1", "a", "000000000000"), "vpc-default", "us-east-1a"),
+                subnet(Ec2Service.defaultSubnetId("us-east-1", "b", "000000000000"), "vpc-default", "us-east-1b"));
     }
 
     private static DbInstance persistedInstance(
@@ -11278,9 +13134,50 @@ class RdsServiceTest {
         return subnet;
     }
 
+    /** Makes {@code groupIds} security groups of {@code vpcId} that the mocked EC2 reports. */
+    private void securityGroupsIn(String vpcId, String... groupIds) {
+        for (String groupId : groupIds) {
+            securityGroups.put(groupId, securityGroup(groupId, groupId, vpcId));
+        }
+    }
+
+    /** Makes {@code groupId} the default security group EC2 reports for {@code vpcId} in us-east-1. */
+    private void vpcDefaultGroup(String vpcId, String groupId) {
+        when(ec2Service.defaultSecurityGroupOf("us-east-1", vpcId))
+                .thenReturn(Optional.of(securityGroup(groupId, "default", vpcId)));
+    }
+
+    /**
+     * Group sg-first in the default VPC, and beside it vpc-app with DB subnet group app-subnets, the
+     * groups sg-app and sg-app-second, and the default group sg-app-default.
+     */
+    private void anotherVpc() {
+        securityGroupsIn("vpc-default", "sg-first");
+        securityGroupsIn("vpc-app", "sg-app", "sg-app-second");
+        vpcDefaultGroup("vpc-app", "sg-app-default");
+        List<String> subnetIds = List.of("subnet-app-a", "subnet-app-b");
+        when(ec2Service.describeSubnets(eq("us-east-1"), eq(subnetIds), eq(Map.of()))).thenReturn(List.of(
+                subnet("subnet-app-a", "vpc-app", "us-east-1a"), subnet("subnet-app-b", "vpc-app", "us-east-1b")));
+        rdsService.createDbSubnetGroup("app-subnets", "app", subnetIds);
+    }
+
+    /** {@link #anotherVpc()}, with instance mydb in the default VPC on sg-first. */
+    private void instanceBesideAnotherVpc() {
+        anotherVpc();
+        createInstanceWithGroups(null, List.of("sg-first"));
+    }
+
+    /** PostgreSQL instance mydb on DB subnet group {@code subnetGroup}, the default when null. */
+    private DbInstance createInstanceWithGroups(String subnetGroup, List<String> groupIds) {
+        return rdsService.createDbInstance("mydb", "postgres", "13",
+                "admin", "password", "dbname", "db.t3.micro",
+                20, false, null, subnetGroup, null, null, false, false, null,
+                Map.of(), groupIds);
+    }
+
     @Test
     void createDbSubnetGroupStoresTheTagsItIsGiven() {
-        rdsService.createDbSubnetGroup("tagged", "d", List.of("subnet-default-a", "subnet-default-b"), "us-east-1",
+        rdsService.createDbSubnetGroup("tagged", "d", List.of(Ec2Service.defaultSubnetId("us-east-1", "a", "000000000000"), Ec2Service.defaultSubnetId("us-east-1", "b", "000000000000")), "us-east-1",
                 Map.of("Name", "tagged", "env", "tst"));
         String arn = "arn:aws:rds:us-east-1:123456789012:subgrp:tagged";
 
@@ -11298,7 +13195,7 @@ class RdsServiceTest {
 
     @Test
     void createDbSubnetGroupErrorNamesMissingSubnetIds() {
-        String subnetA = "subnet-default-a";
+        String subnetA = Ec2Service.defaultSubnetId("us-east-1", "a", "000000000000");
 
         AwsException ex = assertThrows(AwsException.class, () ->
                 rdsService.createDbSubnetGroup("grp", "desc",
@@ -11718,8 +13615,13 @@ class RdsServiceTest {
     }
 
     private static ReadReplicaRequest replicaRequest(String id, String source) {
+        return replicaRequest(id, source, null);
+    }
+
+    /** A replica of {@code source} on DB subnet group {@code subnetGroup}, with nothing else named. */
+    private static ReadReplicaRequest replicaRequest(String id, String source, String subnetGroup) {
         return new ReadReplicaRequest(id, source, null, null, null, null, null, null, null,
-                null, null, null, null, null, null, Map.of());
+                subnetGroup, null, null, null, null, null, Map.of());
     }
 
     @Test
@@ -11754,6 +13656,7 @@ class RdsServiceTest {
 
     @Test
     void createReadReplicaHonoursOverridesAndResolvesAnArnSource() {
+        securityGroupsIn("vpc-default", "sg-replica");
         createPostgresSource("primary");
         when(containerManager.createPostgresSnapshot(any(), eq("admin"))).thenReturn("DUMP");
 
@@ -11777,7 +13680,65 @@ class RdsServiceTest {
     }
 
     @Test
+    void standbyAvailabilityZoneComesFromTheInstancesSubnetGroup() {
+        // A created instance always carries its subnet group's zones, and they need not be the
+        // region's first ones, so the standby has to come from the group rather than the modelling.
+        DbInstance instance = new DbInstance();
+        instance.setMultiAz(true);
+        instance.setAvailabilityZone("us-east-1c");
+        instance.setSubnetAvailabilityZones(Map.of("subnet-c", "us-east-1c", "subnet-d", "us-east-1d"));
+
+        assertEquals("us-east-1d", rdsService.standbyAvailabilityZone(instance));
+    }
+
+    @Test
+    void standbyAvailabilityZoneFallsBackToTheRegionWithoutASubnetGroup() {
+        DbInstance instance = new DbInstance();
+        instance.setMultiAz(true);
+        instance.setAvailabilityZone("us-east-1a");
+
+        assertEquals("us-east-1b", rdsService.standbyAvailabilityZone(instance));
+    }
+
+    @Test
+    void standbyAvailabilityZoneIsNotTheZoneReportedOutsideTheDefaultRegion() {
+        when(config.defaultRegion()).thenReturn("us-east-1");
+        when(config.defaultAvailabilityZone()).thenReturn("us-east-1a");
+        DbInstance instance = new DbInstance();
+        instance.setMultiAz(true);
+        instance.setDbInstanceArn("arn:aws:rds:eu-west-1:123456789012:db:standby");
+
+        assertEquals("eu-west-1b", rdsService.standbyAvailabilityZone(instance),
+                "an instance stored without a zone reports eu-west-1a, so its standby is the next one");
+    }
+
+    @Test
+    void standbyAvailabilityZoneSkipsASingleAzInstance() {
+        DbInstance instance = new DbInstance();
+        instance.setAvailabilityZone("us-east-1a");
+
+        assertNull(rdsService.standbyAvailabilityZone(instance));
+    }
+
+    @Test
+    void standbyAvailabilityZoneSkipsAClusterMemberOrABlankClusterIdentifier() {
+        // A blank identifier means standalone in dbInstanceInnerXml, so it has to mean standalone here.
+        DbInstance member = new DbInstance();
+        member.setMultiAz(true);
+        member.setAvailabilityZone("us-east-1a");
+        member.setDbClusterIdentifier("cluster-1");
+        assertNull(rdsService.standbyAvailabilityZone(member));
+
+        DbInstance blank = new DbInstance();
+        blank.setMultiAz(true);
+        blank.setAvailabilityZone("us-east-1a");
+        blank.setDbClusterIdentifier("");
+        assertEquals("us-east-1b", rdsService.standbyAvailabilityZone(blank));
+    }
+
+    @Test
     void sameRegionReplicaInheritsGroupsAndCrossRegionReplicaGetsDefaultsAndArnLinks() {
+        securityGroupsIn("vpc-default", "sg-source");
         rdsService.createDbParameterGroup("primary-pg", "postgres16", "source group");
         rdsService.createDbInstance("primary", "postgres", "16.3", "admin", "password", "appdb",
                 "db.t3.medium", 50, true, "primary-pg", null, null, null, false, false, null,
@@ -11807,9 +13768,8 @@ class RdsServiceTest {
 
         // A subnet group goes with a source named by ARN; with a plain identifier AWS refuses it.
         AwsException subnetGroup = assertThrows(AwsException.class, () ->
-                rdsService.createDbInstanceReadReplica(new ReadReplicaRequest("third", "primary",
-                        null, null, null, null, null, null, null, "some-subnet-group", null, null,
-                        null, null, null, Map.of()), null));
+                rdsService.createDbInstanceReadReplica(replicaRequest("third", "primary", "some-subnet-group"),
+                        null));
         assertEquals("DBSubnetGroupNotAllowedFault", subnetGroup.getErrorCode());
     }
 
@@ -11820,7 +13780,7 @@ class RdsServiceTest {
                 "db.t3.micro", 20, false, null, null, null, null, false, false, null,
                 Map.of(), List.of(), null, null, true,
                 new DbInstanceSettings(null, null, 0, null, null, null));
-        rdsService.createDbInstance("maria", "mariadb", "11.2", "admin", "password", "appdb",
+        rdsService.createDbInstance("mssql", "sqlserver-se", "15.00", "admin", "Password123!", null,
                 "db.t3.micro", 20, false, null, null, null, null, false);
 
         AwsException noSource = assertThrows(AwsException.class, () ->
@@ -11837,8 +13797,9 @@ class RdsServiceTest {
         assertTrue(backupsOff.getMessage().contains("Automated backups are not enabled"));
 
         AwsException otherEngine = assertThrows(AwsException.class, () ->
-                rdsService.createDbInstanceReadReplica(replicaRequest("r", "maria"), null));
+                rdsService.createDbInstanceReadReplica(replicaRequest("r", "mssql"), null));
         assertEquals("InvalidDBInstanceState", otherEngine.getErrorCode());
+        assertTrue(otherEngine.getMessage().contains("not supported for engine SQLSERVER"));
 
         AwsException replicaMode = assertThrows(AwsException.class, () ->
                 rdsService.createDbInstanceReadReplica(new ReadReplicaRequest("r", "primary",
@@ -11864,6 +13825,35 @@ class RdsServiceTest {
                     rdsService.createDbInstanceReadReplica(replicaRequest("r", source), null));
             assertEquals("DBInstanceNotFound", notFound.getErrorCode(), source);
         }
+    }
+
+    @Test
+    void createReadReplicaCopiesMysqlAndMariadbSourcesWithTheirOwnDumpTools() {
+        when(containerManager.tryStart(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenAnswer(invocation -> new RdsContainerHandle(
+                        "cont-" + invocation.getArgument(1), invocation.getArgument(1), "localhost", 3306));
+        rdsService.createDbInstance("my", "mysql", "8.0.36", "admin", "secret", "appdb",
+                "db.t3.micro", 20, false, null, null, null, null, false);
+        rdsService.createDbInstance("maria", "mariadb", "11.2", "admin", "secret", "appdb",
+                "db.t3.micro", 20, false, null, null, null, null, false);
+        when(containerManager.createMysqlSnapshot(DatabaseEngine.MYSQL, "cont-my", "admin", "secret"))
+                .thenReturn("MYDUMP");
+        when(containerManager.createMysqlSnapshot(DatabaseEngine.MARIADB, "cont-maria", "admin", "secret"))
+                .thenReturn("MARIADUMP");
+
+        DbInstance my = rdsService.createDbInstanceReadReplica(replicaRequest("my-replica", "my"), null);
+        DbInstance maria = rdsService.createDbInstanceReadReplica(replicaRequest("maria-replica", "maria"), null);
+
+        assertEquals(DatabaseEngine.MYSQL, my.getEngine());
+        assertEquals(DbInstanceStatus.AVAILABLE, my.getStatus());
+        assertEquals("my", rdsService.getDbInstance("my-replica").getReadReplicaSourceDbInstanceIdentifier());
+        assertEquals(List.of("my-replica"), rdsService.getDbInstance("my").getReadReplicaDbInstanceIdentifiers());
+        assertEquals(DatabaseEngine.MARIADB, maria.getEngine());
+        verify(containerManager).restoreMysqlSnapshot(
+                DatabaseEngine.MYSQL, "cont-my-replica", "admin", "secret", "MYDUMP");
+        verify(containerManager).restoreMysqlSnapshot(
+                DatabaseEngine.MARIADB, "cont-maria-replica", "admin", "secret", "MARIADUMP");
+        verify(containerManager, never()).createPostgresSnapshot(any(), any());
     }
 
     @Test
@@ -12769,12 +14759,8 @@ class RdsServiceTest {
     @Test
     void proxyEndpointTagsRoundTripAndItDefaultsToTheVpcsDefaultSecurityGroup() {
         DbProxy proxy = proxyForEndpoints("app-proxy", "POSTGRESQL");
-        SecurityGroup defaultGroup = new SecurityGroup();
-        defaultGroup.setGroupId("sg-vpc-default");
-        defaultGroup.setGroupName("default");
         // Picking the group out of the VPC is Ec2Service's job, covered in Ec2ServiceTest.
-        when(ec2Service.defaultSecurityGroupOf("us-east-1", proxy.getVpcId()))
-                .thenReturn(Optional.of(defaultGroup));
+        vpcDefaultGroup(proxy.getVpcId(), "sg-vpc-default");
 
         DbProxyEndpoint endpoint = rdsService.createDbProxyEndpoint("us-east-1", "app-proxy", "ep",
                 PROXY_SUBNET_IDS, List.of(), null, null, Map.of("env", "dev"));

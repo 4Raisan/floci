@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -17,6 +18,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -24,6 +27,74 @@ import static org.mockito.Mockito.when;
 class ContainerTeardownsTest {
 
     private static final Logger LOG = Logger.getLogger(ContainerTeardownsTest.class);
+
+    @Test
+    void resetStopsIndependentContainersConcurrentlyAndReportsFailures() throws Exception {
+        CountDownLatch started = new CountDownLatch(2);
+        CountDownLatch release = new CountDownLatch(1);
+        IllegalStateException failedStop = new IllegalStateException("Docker removal failed");
+        try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
+            Future<?> reset = executor.submit(() -> ContainerTeardowns.stopForReset(List.of(1, 2), id -> {
+                started.countDown();
+                try {
+                    assertTrue(release.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(interrupted);
+                }
+                if (id == 1) {
+                    throw failedStop;
+                }
+            }));
+            try {
+                assertTrue(started.await(5, TimeUnit.SECONDS));
+            } finally {
+                release.countDown();
+            }
+            ExecutionException failure = assertThrows(ExecutionException.class, () -> reset.get(5, TimeUnit.SECONDS));
+            assertSame(failedStop, failure.getCause().getSuppressed()[0]);
+        }
+    }
+
+    @Test
+    void preparesEveryServiceBeforeTheFirstDrain() {
+        assertPreparesBeforeDraining(false);
+    }
+
+    @Test
+    void failedPreparationStillPreparesAndDrainsEveryService() {
+        assertPreparesBeforeDraining(true);
+    }
+
+    private static void assertPreparesBeforeDraining(boolean failPreparation) {
+        List<String> phases = new ArrayList<>();
+        ContainerTeardown first = teardown("first", phases, failPreparation);
+        ContainerTeardown second = teardown("second", phases, false);
+        @SuppressWarnings("unchecked")
+        Instance<ContainerTeardown> teardowns = mock(Instance.class);
+        when(teardowns.iterator()).thenAnswer(ignored -> List.of(first, second).iterator());
+
+        ContainerTeardowns.stopAll(teardowns, LOG);
+
+        assertEquals(List.of("prepare-first", "prepare-second", "stop-first", "stop-second"), phases);
+    }
+
+    private static ContainerTeardown teardown(String name, List<String> phases, boolean failPreparation) {
+        return new ContainerTeardown() {
+            @Override
+            public void beginTeardown() {
+                phases.add("prepare-" + name);
+                if (failPreparation) {
+                    throw new IllegalStateException("injected preparation failure");
+                }
+            }
+
+            @Override
+            public void stopManagedContainers() {
+                phases.add("stop-" + name);
+            }
+        };
+    }
 
     @Test
     void stopAllRunsATeardownWhoseContainersOthersUseAfterTheirs() {

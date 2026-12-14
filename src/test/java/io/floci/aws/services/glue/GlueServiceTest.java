@@ -1,14 +1,10 @@
 package io.floci.aws.services.glue;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.InMemoryStorage;
-import io.floci.aws.core.storage.PersistentStorage;
-import io.floci.aws.core.storage.StorageBackend;
+import io.floci.aws.core.storage.RegionScopedStorage;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.glue.model.AuthenticationConfiguration;
 import io.floci.aws.services.glue.model.Classifier;
@@ -43,13 +39,19 @@ import io.floci.aws.services.glue.schemaregistry.model.RegistryId;
 import io.floci.aws.services.glue.schemaregistry.model.SchemaId;
 import io.floci.aws.services.kms.KmsService;
 import io.floci.aws.services.resourcegroupstagging.ResourceGroupsTaggingService;
+import io.floci.aws.testing.InMemoryStorageFactory;
 import io.floci.aws.testing.ParkingStore;
+import io.floci.core.storage.InMemoryStorage;
+import io.floci.core.storage.PersistentStorage;
+import io.floci.core.storage.StorageBackend;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -132,7 +134,7 @@ class GlueServiceTest {
                        StorageBackend<String, UserDefinedFunction> functions,
                        StorageBackend<String, Table> tables) {
         RegionResolver regionResolver = new RegionResolver(REGION, ACCOUNT_ID);
-        StorageFactory storageFactory = new InMemoryStorageFactory();
+        StorageFactory storageFactory = new InMemoryStorageFactory(ACCOUNT_ID);
         schemaRegistryService = spy(new GlueSchemaRegistryService(storageFactory, regionResolver));
         kmsService = new KmsService(storageFactory, regionResolver);
         databaseStore = new InMemoryStorage<>();
@@ -140,6 +142,8 @@ class GlueServiceTest {
         tableVersionStore = new InMemoryStorage<>();
         columnStatisticsStore = new InMemoryStorage<>();
         partitionStore = partitions;
+        ResourceGroupsTaggingService tagging = new ResourceGroupsTaggingService(null);
+        GlueCustomEntityService customEntities = new GlueCustomEntityService(storageFactory, regionResolver, JacksonConfig.jsonMapper(), tagging);
         glueService = new GlueService(
                 databaseStore,
                 tableStore,
@@ -159,7 +163,7 @@ class GlueServiceTest {
                 new InMemoryStorage<String, DataQualityRuleset>(),
                 new InMemoryStorage<String, Trigger>(),
                 new InMemoryStorage<String, Workflow>(),
-                schemaRegistryService, regionResolver, new ResourceGroupsTaggingService(null), kmsService);
+                schemaRegistryService, customEntities, regionResolver, tagging, kmsService);
         glueService.createDatabase(new Database("db1"));
     }
 
@@ -171,7 +175,7 @@ class GlueServiceTest {
 
     @Test
     void securityConfigurationCrudPreservesEncryptionAndIsRegionScoped() throws Exception {
-        JsonNode encryption = new ObjectMapper().readTree("""
+        JsonNode encryption = JacksonConfig.jsonMapper().readTree("""
                 {"S3Encryption":[{"S3EncryptionMode":"SSE-KMS","KmsKeyArn":"arn:aws:kms:us-east-1:000000000000:key/a"}],
                  "CloudWatchEncryption":{"CloudWatchEncryptionMode":"SSE-KMS"}}
                 """);
@@ -197,7 +201,7 @@ class GlueServiceTest {
 
         @Test
         void rejectsSecurityConfigurationNamesLongerThan255Characters() throws Exception {
-                JsonNode encryption = new ObjectMapper().readTree("{\"EncryptionConfiguration\":{}}");
+                JsonNode encryption = JacksonConfig.jsonMapper().readTree("{\"EncryptionConfiguration\":{}}");
                 String name = "a".repeat(256);
 
                 AwsException exception = assertThrows(AwsException.class,
@@ -1527,18 +1531,6 @@ class GlueServiceTest {
         return statistics;
     }
 
-    private static final class InMemoryStorageFactory extends StorageFactory {
-        private InMemoryStorageFactory() {
-            super(null, null);
-        }
-
-        @Override
-        public <V> AccountAwareStorageBackend<V> create(String serviceName,
-                                                     String fileName,
-                                                     TypeReference<Map<String, V>> typeReference) {
-            return AccountAwareStorageBackend.inMemory("000000000000");
-        }
-    }
 
     private Job createValidJob(String name) {
         Job job = new Job();
@@ -1657,6 +1649,68 @@ class GlueServiceTest {
         String crawlerArn = "arn:aws:glue:" + REGION + ":" + ACCOUNT_ID + ":crawler/tagged-crawler";
         Map<String, String> crawlerTags = glueService.getTags(crawlerArn, REGION);
         assertEquals("prod", crawlerTags.get("env"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void storedTagsAreTheStringTagsOfTheJobOrTheRegistryTheArnNames() {
+        glueService.createJob(createValidJob("stored-tags-job"), Map.of("team", "data"), REGION);
+        String jobArn = "arn:aws:glue:" + REGION + ":" + ACCOUNT_ID + ":job/stored-tags-job";
+        String registryArn = schemaRegistryService.createRegistry("stored-tags-registry", null,
+                Map.of("team", "stream"), REGION).getRegistryArn();
+        Map<String, String> mixed = (Map<String, String>) (Map<?, ?>) Map.of("owner", "ingest", "count", 5);
+        glueService.tagResource(jobArn, mixed, REGION);
+
+        assertEquals(Map.of("team", "data", "owner", "ingest"), glueService.storedTags(jobArn));
+        assertEquals(Map.of("team", "stream"), glueService.storedTags(registryArn));
+        assertEquals(Map.of(), glueService.storedTags(jobArn.replace(ACCOUNT_ID, "111111111111")));
+        assertEquals(Map.of(), glueService.storedTags(jobArn.replace(REGION, "us-west-2")));
+        assertEquals(Map.of(), glueService.storedTags(registryArn.replace(REGION, "us-west-2")));
+        assertEquals(Map.of(), glueService.storedTags(registryArn + "-missing"));
+
+        glueService.deleteJob("stored-tags-job", REGION);
+
+        assertEquals(Map.of(), glueService.storedTags(jobArn));
+    }
+
+    @Test
+    void aTablesAndAFunctionsTagsGoWhenTheyOrTheirDatabaseAreDeleted() {
+        String tableArn = "arn:aws:glue:" + REGION + ":" + ACCOUNT_ID + ":table/db1/tagged";
+        String functionArn = "arn:aws:glue:" + REGION + ":" + ACCOUNT_ID + ":userDefinedFunction/db1/tagged_fn";
+        createTaggedTableAndFunction(tableArn, functionArn);
+        assertEquals(Map.of("team", "data"), glueService.storedTags(tableArn));
+        assertEquals(Map.of("team", "data"), glueService.storedTags(functionArn));
+
+        glueService.deleteTable("db1", "tagged");
+        glueService.deleteUserDefinedFunction("db1", "tagged_fn");
+        Table recreated = new Table();
+        recreated.setName("tagged");
+        glueService.createTable("db1", recreated);
+        UserDefinedFunction function = new UserDefinedFunction();
+        function.setFunctionName("tagged_fn");
+        glueService.createUserDefinedFunction("db1", function);
+
+        assertEquals(Map.of(), glueService.storedTags(tableArn));
+        assertEquals(Map.of(), glueService.storedTags(functionArn));
+
+        glueService.deleteTable("db1", "tagged");
+        glueService.deleteUserDefinedFunction("db1", "tagged_fn");
+        createTaggedTableAndFunction(tableArn, functionArn);
+        glueService.deleteDatabase("db1", REGION);
+
+        assertEquals(Map.of(), glueService.storedTags(tableArn));
+        assertEquals(Map.of(), glueService.storedTags(functionArn));
+    }
+
+    private void createTaggedTableAndFunction(String tableArn, String functionArn) {
+        Table table = new Table();
+        table.setName("tagged");
+        glueService.createTable("db1", table);
+        UserDefinedFunction function = new UserDefinedFunction();
+        function.setFunctionName("tagged_fn");
+        glueService.createUserDefinedFunction("db1", function);
+        glueService.tagResource(tableArn, Map.of("team", "data"), REGION);
+        glueService.tagResource(functionArn, Map.of("team", "data"), REGION);
     }
 
     @Test
@@ -2406,7 +2460,9 @@ class GlueServiceTest {
                 ACCOUNT_ID + "/db1:neighbor:legacy", function("db1:neighbor", "legacy")));
         PersistentStorage<String, UserDefinedFunction> reloaded = new PersistentStorage<>(file, new TypeReference<>() {});
         reloaded.load();
-        setUp(new InMemoryStorage<>(), new AccountAwareStorageBackend<>(reloaded, null, ACCOUNT_ID));
+        // As GlueService's own constructor builds it: the Region view over the account store.
+        setUp(new InMemoryStorage<>(), new RegionScopedStorage<>(
+                new AccountAwareStorageBackend<>(reloaded, null, ACCOUNT_ID), new RegionResolver(REGION, ACCOUNT_ID)));
 
         glueService.deleteDatabase("db1");
         glueService.createDatabase(new Database("db1"));

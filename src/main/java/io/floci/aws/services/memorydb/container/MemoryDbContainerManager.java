@@ -10,6 +10,8 @@ import io.floci.aws.core.common.docker.ContainerLifecycleManager.EndpointInfo;
 import io.floci.aws.core.common.docker.ContainerLogStreamer;
 import io.floci.aws.core.common.docker.ContainerSpec;
 import io.floci.aws.core.common.docker.ContainerStorageHelper;
+import io.floci.aws.lifecycle.ShutdownHook;
+import io.floci.aws.lifecycle.ShutdownOrder;
 import io.floci.aws.services.elasticache.container.RespLineReader;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -35,7 +37,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  * In Docker mode, uses the container's internal network IP directly.
  */
 @ApplicationScoped
-public class MemoryDbContainerManager {
+public class MemoryDbContainerManager implements ShutdownHook {
 
     private static final Logger LOG = Logger.getLogger(MemoryDbContainerManager.class);
     private static final int BACKEND_PORT = 6379;
@@ -102,7 +104,7 @@ public class MemoryDbContainerManager {
             if (!dockerUnavailableLogged) {
                 dockerUnavailableLogged = true;
                 LOG.warnv("No Docker daemon is reachable from Floci ({0}). MemoryDB metadata "
-                        + "operations keep working and clusters still reach 'available', but they "
+                        + "operations keep working and clusters still reach ''available'', but they "
                         + "have no backing Redis/Valkey container until a daemon becomes reachable.",
                         e.getMessage());
             }
@@ -115,13 +117,7 @@ public class MemoryDbContainerManager {
      * container that failed for its own reasons.
      */
     public boolean isDockerReachable() {
-        try {
-            lifecycleManager.getDockerClient().pingCmd().exec();
-            return true;
-        } catch (Exception e) {
-            LOG.debugv("Docker daemon is not reachable: {0}", e.getMessage());
-            return false;
-        }
+        return lifecycleManager.isDockerReachable();
     }
 
     public MemoryDbContainerHandle start(String clusterName, String image) {
@@ -158,6 +154,7 @@ public class MemoryDbContainerManager {
                 .withName(containerName)
                 .withDockerNetwork(config.services().memorydb().dockerNetwork())
                 .withLogRotation()
+                .withPushedLogs()
                 .withLabels(ContainerStorageHelper.resourceIdentityLabels(
                         "memorydb", clusterName, accountId, region));
 
@@ -196,7 +193,7 @@ public class MemoryDbContainerManager {
         String logName = isDefaultScope(accountId, region) ? logicalName : clusterName;
         String logGroup = "/aws/memorydb/cluster/" + logName + "/engine-log";
         String logStream = logStreamer.generateLogStreamName(shortId);
-        Closeable logHandle = logStreamer.attach(
+        Closeable logHandle = logStreamer.attachPolled(
                 info.containerId(), logGroup, logStream, region, "memorydb:" + clusterName);
         handle.setLogStream(logHandle);
 
@@ -298,6 +295,21 @@ public class MemoryDbContainerManager {
     private String resolvedRegion() {
         String region = regionResolver.getRegion();
         return region != null ? region : regionResolver.getDefaultRegion();
+    }
+
+    @Override
+    public String shutdownHookName() {
+        return "MemoryDB container";
+    }
+
+    @Override
+    public int shutdownOrder() {
+        return ShutdownOrder.SIDECAR_CONTAINERS + 40;
+    }
+
+    @Override
+    public void onShutdown() {
+        stopAll();
     }
 
     public void stopAll() {

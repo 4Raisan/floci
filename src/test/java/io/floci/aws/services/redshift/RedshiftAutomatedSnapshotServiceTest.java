@@ -1,6 +1,5 @@
 package io.floci.aws.services.redshift;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.RegionResolver;
@@ -15,8 +14,10 @@ import io.floci.aws.services.redshift.model.Snapshot;
 import io.floci.aws.services.redshift.model.SnapshotSchedule;
 import io.floci.aws.services.redshift.proxy.RedshiftProxyManager;
 import org.awaitility.Awaitility;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import tools.jackson.core.type.TypeReference;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -42,6 +43,16 @@ class RedshiftAutomatedSnapshotServiceTest {
 
     @TempDir
     Path directory;
+
+    /** The factory the last {@link #fixture} opened: a restart stops it first, as the emulator does. */
+    private StorageFactory running;
+
+    @AfterEach
+    void stopTheRunningFactory() {
+        if (running != null) {
+            running.shutdownAll();
+        }
+    }
 
     @Test
     void rateSnapshotsAndCheckpointsSurviveRestartWithoutDuplicateDumps() throws Exception {
@@ -304,7 +315,7 @@ class RedshiftAutomatedSnapshotServiceTest {
         assertNotNull(changed.getUpdatedAt());
         Instant activation = ANCHOR.plusSeconds(7200);
         changed.setUpdatedAt(activation);
-        fixture.schedules().putForAccount(ACCOUNT, changed.getScheduleIdentifier(), changed);
+        fixture.schedules().putForAccount(ACCOUNT, RedshiftService.regionalKey("us-east-1", changed.getScheduleIdentifier()), changed);
 
         fixture.service().runSnapshotSchedules(activation.plusSeconds(7199));
         assertEquals(1, fixture.snapshots().scanForAccount(ACCOUNT, key -> true).size());
@@ -330,13 +341,16 @@ class RedshiftAutomatedSnapshotServiceTest {
 
     @Test
     void sweepCannotReadNewRulesWithTheOldActivationTime() throws Exception {
-        Fixture fixture = fixture();
+        // The stored schedule is a spy so the test can pause between its setters, which catches an update that
+        // changes the stored object in place. In-memory and persistent storage both hand the service that same
+        // object; persistent storage would also write it to JSON, which a Mockito spy cannot be. So: in memory.
+        Fixture fixture = fixture("memory");
         Instant activation = Instant.now().minusSeconds(7200);
         Cluster cluster = seed(fixture, ACCOUNT, "warehouse", "us-east-1", "rate(24 hours)");
         cluster.setAutomatedSnapshotAnchor(activation);
-        SnapshotSchedule schedule = spy(fixture.schedules().getForAccount(ACCOUNT, "schedule-warehouse").orElseThrow());
+        SnapshotSchedule schedule = spy(fixture.schedules().getForAccount(ACCOUNT, RedshiftService.regionalKey("us-east-1", "schedule-warehouse")).orElseThrow());
         schedule.setUpdatedAt(activation);
-        fixture.schedules().putForAccount(ACCOUNT, "schedule-warehouse", schedule);
+        fixture.schedules().putForAccount(ACCOUNT, RedshiftService.regionalKey("us-east-1", "schedule-warehouse"), schedule);
         CountDownLatch betweenSetters = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         doAnswer(invocation -> {
@@ -417,12 +431,20 @@ class RedshiftAutomatedSnapshotServiceTest {
     }
 
     private Fixture fixture() {
+        return fixture("persistent");
+    }
+
+    private Fixture fixture(String storageMode) {
         EmulatorConfig config = mock(EmulatorConfig.class, RETURNS_DEEP_STUBS);
         when(config.storage().persistentPath()).thenReturn(directory.toString());
         when(config.defaultAccountId()).thenReturn(ACCOUNT);
         ServiceConfigAccess access = mock(ServiceConfigAccess.class);
-        when(access.storageMode("redshift")).thenReturn("persistent");
+        when(access.storageMode("redshift")).thenReturn(storageMode);
+        if (running != null) {
+            running.shutdownAll();
+        }
         StorageFactory factory = spy(new StorageFactory(config, access));
+        running = factory;
         AccountAwareStorageBackend<AutomatedSnapshotState> states = spy(factory.create("redshift",
                 "redshift-automated-snapshot-state.json", new TypeReference<Map<String, AutomatedSnapshotState>>() { }));
         doReturn(states).when(factory).create(eq("redshift"), eq("redshift-automated-snapshot-state.json"), any());
@@ -452,7 +474,7 @@ class RedshiftAutomatedSnapshotServiceTest {
         if (definition != null) {
             SnapshotSchedule schedule = new SnapshotSchedule("schedule-" + id, null, List.of(definition));
             schedule.setUpdatedAt(ANCHOR);
-            fixture.schedules().putForAccount(account, schedule.getScheduleIdentifier(), schedule);
+            fixture.schedules().putForAccount(account, RedshiftService.regionalKey(region, schedule.getScheduleIdentifier()), schedule);
             cluster.setSnapshotScheduleIdentifier(schedule.getScheduleIdentifier());
         }
         fixture.clusters().putForAccount(account, id, cluster);

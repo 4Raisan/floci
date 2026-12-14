@@ -13,6 +13,9 @@ import java.util.Map;
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class LambdaFunction {
 
+    public static final int MIN_MEMORY_MB = 128;
+    public static final int MAX_MEMORY_MB = 10240;
+
     private String functionName;
     private String functionArn;
     private String accountId;
@@ -21,7 +24,7 @@ public class LambdaFunction {
     private String handler;
     private String description;
     private int timeout = 3;
-    private int memorySize = 128;
+    private int memorySize = MIN_MEMORY_MB;
     private String state = "Active";
     private String stateReason;
     private String stateReasonCode;
@@ -35,7 +38,7 @@ public class LambdaFunction {
     private String s3Bucket;
     private String s3Key;
     private Map<String, String> environment = new HashMap<>();
-    private Map<String, String> tags = new HashMap<>();
+    private volatile Map<String, String> tags = new HashMap<>();
     private List<Map<String, Object>> policies = new ArrayList<>();
     private long lastModified;
     private String revisionId;
@@ -50,6 +53,9 @@ public class LambdaFunction {
     private String version = "$LATEST";
     private LambdaUrlConfig urlConfig;
     private Integer reservedConcurrentExecutions;
+    private String recursiveLoop;
+    private String updateRuntimeOn;
+    private String runtimeVersionArn;
     private List<String> architectures;
     private int ephemeralStorageSize = 512;
     private String tracingMode = "PassThrough";
@@ -172,6 +178,12 @@ public class LambdaFunction {
     public void setUrlConfig(LambdaUrlConfig urlConfig) { this.urlConfig = urlConfig; }
 
     public Integer getReservedConcurrentExecutions() { return reservedConcurrentExecutions; }
+    public String getRecursiveLoop() { return recursiveLoop; }
+    public void setRecursiveLoop(String recursiveLoop) { this.recursiveLoop = recursiveLoop; }
+    public String getUpdateRuntimeOn() { return updateRuntimeOn; }
+    public void setUpdateRuntimeOn(String updateRuntimeOn) { this.updateRuntimeOn = updateRuntimeOn; }
+    public String getRuntimeVersionArn() { return runtimeVersionArn; }
+    public void setRuntimeVersionArn(String runtimeVersionArn) { this.runtimeVersionArn = runtimeVersionArn; }
     public void setReservedConcurrentExecutions(Integer reservedConcurrentExecutions) { this.reservedConcurrentExecutions = reservedConcurrentExecutions; }
 
     public List<String> getArchitectures() { return architectures; }

@@ -1,6 +1,5 @@
 package io.floci.aws.services.memorydb;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
@@ -8,7 +7,6 @@ import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.StripedLocks;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.AccountAwareStorageBackend.AccountEntry;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.elasticache.proxy.SigV4Validator;
 import io.floci.aws.services.memorydb.container.MemoryDbContainerHandle;
@@ -19,15 +17,19 @@ import io.floci.aws.services.memorydb.model.Cluster;
 import io.floci.aws.services.memorydb.model.ClusterStatus;
 import io.floci.aws.services.memorydb.model.Endpoint;
 import io.floci.aws.services.memorydb.model.User;
+import io.floci.aws.services.memorydb.proxy.MemoryDbAuthProxy;
 import io.floci.aws.services.memorydb.proxy.MemoryDbProxyManager;
+import io.floci.core.storage.StorageBackend;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
 
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -420,8 +422,7 @@ public class MemoryDbService {
                         cluster.setContainerPort(handle.getPort());
                         proxyManager.startProxy(identity, authRequired, cluster.getProxyPort(),
                                 handle.getHost(), handle.getPort(),
-                                (username, secret) -> authenticate(cluster.getName(), username, secret,
-                                        cluster.getRegion(), entry.accountId()));
+                                clusterAuthenticator(cluster, entry.accountId()));
                     } else {
                         LOG.warnv("MemoryDB cluster {0} restored as metadata only: no Docker daemon is reachable",
                                 ownerKey);
@@ -708,22 +709,39 @@ public class MemoryDbService {
 
     // ──────────────────────────── Tags ────────────────────────────
 
-    public Map<String, String> listTags(String resourceArn) {
-        return taggedResource(resourceArn).tags();
+    /**
+     * The resource's tags, as a copy taken under the monitor its tag changes hold, so a concurrent change, IAM's read
+     * of them for an {@code aws:ResourceTag} condition included ({@link #storedTags}), sees them whole or not at all.
+     */
+    public synchronized Map<String, String> listTags(String resourceArn) {
+        return new LinkedHashMap<>(taggedResource(resourceArn).tags());
     }
 
-    public Map<String, String> tagResource(String resourceArn, Map<String, String> tags) {
+    /**
+     * The tags of the caller's cluster, user or ACL the ARN names, by key, as {@link #listTags} reads them; empty for
+     * an ARN of another account or Region, or one naming no resource MemoryDB holds.
+     */
+    public synchronized Map<String, String> storedTags(String resourceArn) {
+        try {
+            return new LinkedHashMap<>(taggedResource(resourceArn).tags());
+        } catch (AwsException expected) {
+            // A resource the service does not hold has no stored tags for IAM to read.
+            return Map.of();
+        }
+    }
+
+    public synchronized Map<String, String> tagResource(String resourceArn, Map<String, String> tags) {
         TaggedResource resource = taggedResource(resourceArn);
         resource.tags().putAll(tags);
         resource.save().run();
-        return resource.tags();
+        return new LinkedHashMap<>(resource.tags());
     }
 
-    public Map<String, String> untagResource(String resourceArn, List<String> tagKeys) {
+    public synchronized Map<String, String> untagResource(String resourceArn, List<String> tagKeys) {
         TaggedResource resource = taggedResource(resourceArn);
         tagKeys.forEach(resource.tags()::remove);
         resource.save().run();
-        return resource.tags();
+        return new LinkedHashMap<>(resource.tags());
     }
 
     // ──────────────────────────── Authentication ────────────────────────────
@@ -733,42 +751,93 @@ public class MemoryDbService {
      * username corresponds to the single-argument {@code AUTH <secret>} form and targets
      * the {@code default} user. The user's own auth mode decides how the secret is
      * checked: a password is compared against the user's passwords, an IAM token is
-     * verified as a SigV4 presigned URL.
+     * verified as a SigV4 presigned URL whose signer may connect to the cluster and user.
      */
     public boolean authenticate(String clusterName, String username, String secret) {
         return authenticate(clusterName, username, secret, currentRegion());
     }
 
     public boolean authenticate(String clusterName, String username, String secret, String region) {
-        return authenticate(clusterName, username, secret, region, regionResolver.getAccountId());
+        return authenticate(clusterName, username, secret, region, regionResolver.getAccountId(), null);
     }
 
     private boolean authenticate(String clusterName, String username, String secret, String region,
-                                  String accountId) {
+                                  String accountId, String sourceIp) {
         Cluster cluster = ownedResourceGet(clusters, accountId, clusterName, region).orElse(null);
         if (cluster == null) {
             return false;
         }
-        String aclName = cluster.getAclName();
-        if (DEFAULT_ACL.equals(aclName)) {
+        if (DEFAULT_ACL.equals(cluster.getAclName())) {
             return true;
         }
-        Acl acl = ownedResourceGet(acls, accountId, aclName, region).orElse(null);
-        if (acl == null) {
-            return false;
-        }
-        String target = (username == null || username.isEmpty()) ? DEFAULT_USER : username;
-        if (!acl.getUserNames().contains(target)) {
-            return false;
-        }
-        User user = resolveUser(target, region, accountId);
-        if (user == null) {
+        User user = aclMember(cluster, username, region, accountId);
+        if (user == null || DEFAULT_USER.equals(user.getName())) {
+            // AWS lets the built-in default user belong only to the open-access ACL, so it signs in nowhere else.
             return false;
         }
         return switch (user.getAuthMode()) {
-            case IAM -> sigV4Validator.validate(secret, clusterName, user.getName());
+            // A long-term key signs only for its own account's cluster.
+            case IAM -> sigV4Validator.admits(secret, clusterName, user.getName(), accountId,
+                    connectResources(cluster, user, region, accountId), sourceIp);
             case PASSWORD -> user.getPasswords() != null && user.getPasswords().contains(secret);
             case NO_PASSWORD -> true;
+        };
+    }
+
+    /**
+     * The user of the cluster's ACL that {@code username} names, the {@code default} user for a blank
+     * name, or null when the ACL does not hold it.
+     */
+    private User aclMember(Cluster cluster, String username, String region, String accountId) {
+        Acl acl = ownedResourceGet(acls, accountId, cluster.getAclName(), region).orElse(null);
+        if (acl == null) {
+            return null;
+        }
+        String target = (username == null || username.isEmpty()) ? DEFAULT_USER : username;
+        if (!acl.getUserNames().contains(target)) {
+            return null;
+        }
+        return resolveUser(target, region, accountId);
+    }
+
+    /**
+     * Bound to the account that owns the cluster, since the proxy calls back on its own thread. A
+     * cluster cannot change its ACL, so whether access strings apply is fixed when the proxy starts.
+     */
+    private MemoryDbAuthProxy.AuthValidator clusterAuthenticator(Cluster cluster, String accountId) {
+        String name = cluster.getName();
+        String region = cluster.getRegion();
+        boolean ownAcl = !DEFAULT_ACL.equals(cluster.getAclName());
+        return new MemoryDbAuthProxy.AuthValidator() {
+            @Override
+            public boolean authenticate(String username, String secret) {
+                return authenticate(username, secret, null);
+            }
+
+            @Override
+            public boolean authenticate(String username, String secret, String sourceIp) {
+                return MemoryDbService.this.authenticate(name, username, secret, region, accountId, sourceIp);
+            }
+
+            @Override
+            public boolean enforcesAccessStrings() {
+                return ownAcl;
+            }
+
+            @Override
+            public String accessString(String username) {
+                return member(username).map(User::getAccessString).orElse(null);
+            }
+
+            @Override
+            public boolean signsInWithIam(String username) {
+                return member(username).map(user -> user.getAuthMode() == AuthMode.IAM).orElse(false);
+            }
+
+            private Optional<User> member(String username) {
+                return ownedResourceGet(clusters, accountId, name, region)
+                        .map(current -> aclMember(current, username, region, accountId));
+            }
         };
     }
 
@@ -923,8 +992,7 @@ public class MemoryDbService {
 
                     proxyManager.startProxy(identity, authRequired, proxyPort,
                             handle.getHost(), handle.getPort(),
-                            (username, secret) -> authenticate(name, username, secret, cluster.getRegion(),
-                                    cluster.getAccountId()));
+                            clusterAuthenticator(cluster, cluster.getAccountId()));
                 } else {
                     LOG.warnv("MemoryDB cluster {0} created without a backing container: no Docker "
                             + "daemon is reachable. Metadata operations work; connections to the "
@@ -1116,6 +1184,23 @@ public class MemoryDbService {
 
     private String buildArn(String region, String resourceType, String name) {
         return regionResolver.buildArn("memorydb", region, resourceType + "/" + name);
+    }
+
+    /**
+     * The resources an IAM authentication token connects to, on each of which its signer needs the connect action:
+     * "The IAM identity needs an associated policy to grant the memorydb:Connect action to the MemoryDB cluster and
+     * MemoryDB user". A cluster or user persisted without its ARN is named by the ARN MemoryDB mints for it in the
+     * cluster's account and {@code region}.
+     */
+    private List<String> connectResources(Cluster cluster, User user, String region, String accountId) {
+        return List.of(storedOrMintedArn(cluster.getArn(), region, accountId, "cluster", cluster.getName()),
+                storedOrMintedArn(user.getArn(), region, accountId, "user", user.getName()));
+    }
+
+    private String storedOrMintedArn(String stored, String region, String accountId, String resourceType,
+                                     String name) {
+        return stored != null && !stored.isBlank()
+                ? stored : regionResolver.buildArn("memorydb", region, accountId, resourceType + "/" + name);
     }
 
     private String resolveEndpointHost() {

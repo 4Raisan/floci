@@ -1,11 +1,11 @@
 package io.floci.aws.services.redshift.spectrum;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.AwsRegions;
 import io.floci.aws.core.common.Digests;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.core.common.RequestScopes;
 import io.floci.aws.services.floci.duck.FlociDuckClient;
 import io.floci.aws.services.glue.GlueService;
@@ -15,6 +15,7 @@ import io.floci.aws.services.glue.model.Partition;
 import io.floci.aws.services.glue.model.StorageDescriptor;
 import io.floci.aws.services.glue.model.Table;
 import io.floci.aws.services.iam.IamService;
+import io.floci.aws.services.lakeformation.LakeFormationAuthorizer;
 import io.floci.aws.services.redshift.proxy.RedshiftRoleAccess;
 import io.floci.aws.services.redshift.proxy.S3CopySimulator;
 import io.floci.aws.services.s3.S3ResourceArns;
@@ -24,12 +25,18 @@ import io.floci.aws.services.s3.model.S3Object;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.RoundingMode;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -43,6 +50,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
@@ -59,7 +67,7 @@ import java.util.stream.Stream;
 @ApplicationScoped
 public class ExternalTableMaterializer {
     private static final Logger LOG = Logger.getLogger(ExternalTableMaterializer.class);
-    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final ObjectMapper JSON = JacksonConfig.jsonMapper();
     public static final String SCRATCH_BUCKET = S3Service.REDSHIFT_SPECTRUM_SCRATCH_BUCKET;
     private static final String SQLSTATE_LOAD_FAILED = "58030";
     private static final String SQLSTATE_INSUFFICIENT_PRIVILEGE = "42501";
@@ -74,7 +82,7 @@ public class ExternalTableMaterializer {
     private static final Duration STALE_SCRATCH_AGE = Duration.ofHours(1);
     private static final String ICEBERG_SETUP = "INSTALL iceberg; LOAD iceberg;\n";
     private static final String ICEBERG_MANIFESTS = "SELECT DISTINCT manifest_path FROM read_avro(%s)";
-    private static final String ICEBERG_DATA_FILES = "SELECT DISTINCT file_path FROM iceberg_metadata(%s) "
+    private static final String ICEBERG_DATA_FILES = "SELECT DISTINCT file_path FROM iceberg_metadata(%s%s) "
             + "WHERE status IN ('ADDED', 'EXISTING')";
     private static final String COPY_OPTIONS = "WITH (FORMAT csv, HEADER true, NULL '\\N')";
     public enum Outcome { NOT_EXTERNAL, CURRENT, LOADED }
@@ -84,6 +92,7 @@ public class ExternalTableMaterializer {
     private final S3Service s3Service;
     private final IamService iamService;
     private final EmulatorConfig config;
+    private final LakeFormationAuthorizer lakeFormation;
     private final ExternalCatalogLocks catalogLocks;
     private final ConcurrentHashMap<String, String> fingerprints = new ConcurrentHashMap<>();
     /** Column definitions each loaded table was created with, to tell a data reload from a schema change. */
@@ -107,6 +116,10 @@ public class ExternalTableMaterializer {
 
     /** Partitions an uncommitted transaction loaded, valid only while the table's generation is unchanged. */
     private record PendingPartitions(LoadedPartitions state, String definitions, long generation) { }
+
+    /** Snapshot of one cached table entry, used to prune only unchanged stale destination entries on rename. */
+    record TableSnapshot(String fingerprint, String schemaSignature, LoadedPartitions loadedPartitions,
+                         long generation) { }
 
     public void finishCycle(BackendSql backend) {
         pendingLoads.remove(backend);
@@ -183,18 +196,21 @@ public class ExternalTableMaterializer {
     }
 
     public ExternalTableMaterializer(FlociDuckClient duckClient, GlueService glueService, S3Service s3Service,
-                                     IamService iamService, EmulatorConfig config) {
-        this(duckClient, glueService, s3Service, iamService, config, new ExternalCatalogLocks());
+                                     IamService iamService, EmulatorConfig config,
+                                     LakeFormationAuthorizer lakeFormation) {
+        this(duckClient, glueService, s3Service, iamService, config, lakeFormation, new ExternalCatalogLocks());
     }
 
     @Inject
     public ExternalTableMaterializer(FlociDuckClient duckClient, GlueService glueService, S3Service s3Service,
-                                     IamService iamService, EmulatorConfig config, ExternalCatalogLocks catalogLocks) {
+                                     IamService iamService, EmulatorConfig config,
+                                     LakeFormationAuthorizer lakeFormation, ExternalCatalogLocks catalogLocks) {
         this.duckClient = duckClient;
         this.glueService = glueService;
         this.s3Service = s3Service;
         this.iamService = iamService;
         this.config = config;
+        this.lakeFormation = lakeFormation;
         this.catalogLocks = catalogLocks;
     }
 
@@ -243,13 +259,15 @@ public class ExternalTableMaterializer {
             throw exception;
         }
         String label = binding.schemaName() + "." + tableName;
+        // Checked ahead of the cache probe below, so a revoke takes effect on data already loaded.
+        authorizeLakeFormation(binding, session, table.getName(), label);
         // DuckDB reads as the account, so the bound role's access is enforced here, ahead of the read,
         // with the same signed authorization COPY uses: identity policy and bucket policy.
         RedshiftRoleAccess.RoleSession roleSession = openRoleSession(binding, session);
         try {
             Location location = Location.parse(table);
             authorizeIcebergMetadata(session.accountId(), binding, roleSession, table, location);
-            authorizeIcebergManifests(session.accountId(), binding, roleSession, table, location);
+            IcebergPin pin = authorizeIcebergManifests(session.accountId(), binding, roleSession, table, location);
             List<Partition> partitions = partitions(session.accountId(), binding, table);
             if (holdsPartitions(table, session, backend, partitions)) {
                 return ensurePartitions(backend, session, binding, roleSession, table, location, partitions, sql,
@@ -258,7 +276,9 @@ public class ExternalTableMaterializer {
             List<ReadSource> sources = readSources(session.accountId(), binding, roleSession, table, location, partitions);
             List<S3Object> objects = sources.stream().flatMap(source -> source.objects().stream()).toList();
             authorizeObjects(session.accountId(), binding, roleSession, sources);
-            authorizeIcebergDataFiles(session.accountId(), binding, roleSession, table, location);
+            authorizeIcebergDataFiles(session.accountId(), binding, roleSession, table, location, pin);
+            // the data-file listing re-reads the metadata, so it only vouches for the pinned snapshot if that held still
+            verifyIcebergPin(session.accountId(), pin);
             String cacheKey = cacheKey(session, binding, tableName);
             String fingerprint = fingerprint(table, partitions, objects);
             // An Iceberg snapshot can change through its metadata or manifests while the Glue table and the
@@ -284,7 +304,7 @@ public class ExternalTableMaterializer {
                 // a load of every partition replaces what the table held, so the partitions it holds are no longer known
                 dropHeld(cacheKey);
                 dropStaged(backend, cacheKey);
-                String definitions = load(backend, session, binding, roleSession, table, sources, previousSignature, null);
+                String definitions = load(backend, session, binding, roleSession, table, sources, previousSignature, null, pin);
                 if (!backend.permitsCachePublication()) {
                     fingerprints.remove(cacheKey);
                     PendingLoad loaded = new PendingLoad(fingerprint, definitions);
@@ -430,7 +450,7 @@ public class ExternalTableMaterializer {
             pendingLoads.values().forEach(loads -> loads.remove(cacheKey));
             dropHeld(cacheKey);
             dropStaged(backend, cacheKey);
-            load(backend, session, binding, roleSession, table, toLoad, previousSignature, reset ? null : deletions);
+            load(backend, session, binding, roleSession, table, toLoad, previousSignature, reset ? null : deletions, null);
             LoadedPartitions loadedState = new LoadedPartitions(identity, Map.copyOf(loaded));
             if (mayRollBack) {
                 // a rollback restores the committed columns, so a changed signature cannot be trusted afterwards
@@ -479,12 +499,13 @@ public class ExternalTableMaterializer {
     }
 
     public void forget(String clusterKey, String databaseName, String schemaName, String tableName) {
-        forgetMatching(key -> key.equals(clusterKey + "|" + databaseName + "|" + schemaName + "|" + tableName));
+        String target = tableKey(clusterKey, databaseName, schemaName, tableName);
+        forgetMatching(key -> key.equals(target));
     }
 
     /** Reloads data after a catalog change without dropping the table's grants and dependent views. */
     public void invalidateTable(String clusterKey, String databaseName, String schemaName, String tableName) {
-        String key = clusterKey + "|" + databaseName + "|" + schemaName + "|" + tableName;
+        String key = tableKey(clusterKey, databaseName, schemaName, tableName);
         ReentrantLock lock = locks.computeIfAbsent(key, ignored -> new ReentrantLock());
         lock.lock();
         try {
@@ -526,15 +547,127 @@ public class ExternalTableMaterializer {
         String prefix = schemaPrefix(clusterKey, databaseName, schemaName);
         return Stream.concat(fingerprints.keySet().stream(), loadedPartitions.keySet().stream())
                 .filter(key -> key.startsWith(prefix))
-                .map(key -> key.substring(prefix.length())).collect(Collectors.toSet());
+                .map(key -> URLDecoder.decode(key.substring(prefix.length()), StandardCharsets.UTF_8))
+                .collect(Collectors.toSet());
     }
 
     public void forgetCluster(String clusterKey) {
-        forgetMatching(key -> key.startsWith(clusterKey + "|"));
+        String prefix = clusterPrefix(clusterKey);
+        forgetMatching(key -> key.startsWith(prefix));
+    }
+
+    Map<String, TableSnapshot> snapshotDatabase(String clusterKey, String databaseName) {
+        String prefix = databasePrefix(clusterKey, databaseName);
+        Map<String, TableSnapshot> snapshot = new HashMap<>();
+        locks.forEach((key, lock) -> {
+            if (key.startsWith(prefix)) {
+                lock.lock();
+                try {
+                    String fingerprint = fingerprints.get(key);
+                    String signature = schemaSignatures.get(key);
+                    LoadedPartitions partitions = loadedPartitions.get(key);
+                    if (fingerprint != null || signature != null || partitions != null) {
+                        snapshot.put(key, new TableSnapshot(fingerprint, signature, partitions, generation(key)));
+                    }
+                } finally {
+                    lock.unlock();
+                }
+            }
+        });
+        return snapshot;
+    }
+
+    /** Moves every cached table state of a renamed database to its new name, keeping schema signatures intact. */
+    public void renameDatabase(String clusterKey, String from, String to) {
+        renameDatabase(clusterKey, from, to, Map.of());
+    }
+
+    void renameDatabase(String clusterKey, String from, String to, Map<String, TableSnapshot> staleAtTarget) {
+        if (from.equals(to)) {
+            return;
+        }
+        String oldPrefix = databasePrefix(clusterKey, from);
+        String newPrefix = databasePrefix(clusterKey, to);
+        Set<String> movedNewKeys = new HashSet<>();
+        List<String> keys = locks.keySet().stream().filter(key -> key.startsWith(oldPrefix)).toList();
+        for (String oldKey : keys) {
+            String newKey = newPrefix + oldKey.substring(oldPrefix.length());
+            movedNewKeys.add(newKey);
+            ReentrantLock oldLock = locks.computeIfAbsent(oldKey, ignored -> new ReentrantLock());
+            ReentrantLock newLock = locks.computeIfAbsent(newKey, ignored -> new ReentrantLock());
+            ReentrantLock first = oldKey.compareTo(newKey) < 0 ? oldLock : newLock;
+            ReentrantLock second = first == oldLock ? newLock : oldLock;
+            first.lock();
+            try {
+                second.lock();
+                try {
+                    moveEntry(fingerprints, oldKey, newKey);
+                    moveEntry(schemaSignatures, oldKey, newKey);
+                    moveEntry(loadedPartitions, oldKey, newKey);
+                    moveEntry(latestLoads, oldKey, newKey);
+                    pendingLoads.values().forEach(loads -> loads.remove(oldKey));
+                    pendingPartitions.values().forEach(staged -> staged.remove(oldKey));
+                    generations.merge(oldKey, 1L, Long::sum);
+                    generations.merge(newKey, 1L, Long::sum);
+                } finally {
+                    second.unlock();
+                }
+            } finally {
+                first.unlock();
+            }
+        }
+        if (staleAtTarget != null && !staleAtTarget.isEmpty()) {
+            staleAtTarget.forEach((staleKey, expected) -> {
+                if (movedNewKeys.contains(staleKey)) {
+                    return;
+                }
+                ReentrantLock lock = locks.computeIfAbsent(staleKey, ignored -> new ReentrantLock());
+                lock.lock();
+                try {
+                    if (Objects.equals(fingerprints.get(staleKey), expected.fingerprint())
+                            && Objects.equals(schemaSignatures.get(staleKey), expected.schemaSignature())
+                            && Objects.equals(loadedPartitions.get(staleKey), expected.loadedPartitions())
+                            && generation(staleKey) == expected.generation()) {
+                        fingerprints.remove(staleKey);
+                        dropHeld(staleKey);
+                        schemaSignatures.remove(staleKey);
+                        latestLoads.remove(staleKey);
+                        pendingLoads.values().forEach(loads -> loads.remove(staleKey));
+                    }
+                } finally {
+                    lock.unlock();
+                }
+            });
+        }
+    }
+
+    private static <V> void moveEntry(Map<String, V> map, String oldKey, String newKey) {
+        V value = map.remove(oldKey);
+        if (value != null) {
+            map.put(newKey, value);
+        } else {
+            map.remove(newKey);
+        }
+    }
+
+    private static String encodeKeyPart(String component) {
+        return URLEncoder.encode(component, StandardCharsets.UTF_8);
+    }
+
+    private static String clusterPrefix(String clusterKey) {
+        return encodeKeyPart(clusterKey) + "|";
+    }
+
+    private static String databasePrefix(String clusterKey, String databaseName) {
+        return clusterPrefix(clusterKey) + encodeKeyPart(databaseName) + "|";
     }
 
     private static String schemaPrefix(String clusterKey, String databaseName, String schemaName) {
-        return clusterKey + "|" + databaseName + "|" + schemaName + "|";
+        return databasePrefix(clusterKey, databaseName) + encodeKeyPart(schemaName) + "|";
+    }
+
+    private static String tableKey(String clusterKey, String databaseName, String schemaName, String tableName) {
+        return schemaPrefix(clusterKey, databaseName, schemaName) + encodeKeyPart(tableName);
     }
 
     private RedshiftRoleAccess.RoleSession openRoleSession(ExternalSchemaBinding binding, SpectrumSession session) {
@@ -588,6 +721,17 @@ public class ExternalTableMaterializer {
         }
     }
 
+    private void authorizeLakeFormation(ExternalSchemaBinding binding, SpectrumSession session, String glueTable,
+                                        String label) {
+        if (!config.services().redshift().spectrumLakeFormationEnforcement()) {
+            return;
+        }
+        if (!lakeFormation.canSelect(session.accountId(), binding.iamRoleArn(), binding.glueDatabase(), glueTable)) {
+            throw new SpectrumSqlException(SQLSTATE_INSUFFICIENT_PRIVILEGE,
+                    "Insufficient Lake Formation permission(s) on external table \"" + label + "\"");
+        }
+    }
+
     private void authorizeObjects(String accountId, ExternalSchemaBinding binding,
                                   RedshiftRoleAccess.RoleSession roleSession, List<ReadSource> sources) {
         try {
@@ -606,12 +750,12 @@ public class ExternalTableMaterializer {
     /**
      * Iceberg manifests can name data files outside the table location. DuckDB performs the scan
      * with account credentials, so authorize each live data-file path as the bound role first.
-     * The scan re-reads the metadata afterwards, so a metadata object overwritten between the two
-     * steps is not covered. Before routing user queries here, pin the authorized snapshot and its
-     * file list for the scan, or enforce the role during the scan in the sidecar.
+     * The listing and the scan re-read the metadata, so both name the snapshot pinned when the manifests
+     * were authorized, and the metadata object's ETag is checked around them (see {@link #verifyIcebergPin}).
      */
     private void authorizeIcebergDataFiles(String accountId, ExternalSchemaBinding binding,
-                                           RedshiftRoleAccess.RoleSession roleSession, Table table, Location location) {
+                                           RedshiftRoleAccess.RoleSession roleSession, Table table, Location location,
+                                           IcebergPin pin) {
         if (!GlueTableResolver.isIcebergTable(table)) {
             return;
         }
@@ -620,7 +764,7 @@ public class ExternalTableMaterializer {
             throw new SpectrumSqlException("0A000", "Iceberg table \"" + table.getName()
                     + "\" has no supported metadata_location");
         }
-        String sql = ICEBERG_DATA_FILES.formatted(sqlPathLiteral(metadata));
+        String sql = ICEBERG_DATA_FILES.formatted(sqlPathLiteral(metadata), snapshotArgument(pin));
         List<Map<String, Object>> rows = duckQuery(accountId, roleSession, sql);
         for (Map<String, Object> row : rows) {
             Object value = row.get("file_path");
@@ -642,14 +786,15 @@ public class ExternalTableMaterializer {
      * Resolve and authorize both levels first, so the sidecar cannot read them using the emulator's
      * account credentials when the bound Redshift role is denied access.
      */
-    private void authorizeIcebergManifests(String accountId, ExternalSchemaBinding binding,
-                                           RedshiftRoleAccess.RoleSession roleSession, Table table, Location location) {
+    private IcebergPin authorizeIcebergManifests(String accountId, ExternalSchemaBinding binding,
+                                                 RedshiftRoleAccess.RoleSession roleSession, Table table,
+                                                 Location location) {
         if (!GlueTableResolver.isIcebergTable(table)) {
-            return;
+            return null;
         }
         String metadata = GlueTableResolver.icebergMetadataLocation(table);
         if (metadata == null || metadata.isBlank()) {
-            return;
+            return null;
         }
         S3Location metadataObjectLocation = icebergFileLocation(metadata, location);
         S3Object metadataObject = RequestScopes.callAs(accountId,
@@ -660,21 +805,29 @@ public class ExternalTableMaterializer {
         JsonNode metadataJson;
         try {
             metadataJson = JSON.readTree(metadataObject.getData());
-        } catch (IOException exception) {
+        } catch (JacksonException exception) {
             throw new SpectrumSqlException("XX000", "Iceberg table metadata is not valid JSON");
         }
-        String currentSnapshotId = metadataJson.path("current-snapshot-id").asText();
+        IcebergPin pin = new IcebergPin(metadataObjectLocation, metadataObject.getETag(), null);
+        String currentSnapshotId = JsonNodes.asText(metadataJson.path("current-snapshot-id"));
         if (currentSnapshotId.isBlank() || "-1".equals(currentSnapshotId)) {
             if (metadataJson.path("snapshots").size() > 0) {
                 // the scan could pick a snapshot whose manifests were never authorized
                 throw new SpectrumSqlException("XX000", "Iceberg table metadata has snapshots but no current snapshot");
             }
-            return;
+            return pin;
         }
+        Long snapshotId;
+        try {
+            snapshotId = Long.parseLong(currentSnapshotId);
+        } catch (NumberFormatException exception) {
+            throw new SpectrumSqlException("XX000", "Iceberg table metadata has an invalid current snapshot id");
+        }
+        pin = new IcebergPin(metadataObjectLocation, metadataObject.getETag(), snapshotId);
         String manifestListPath = null;
         for (JsonNode snapshot : metadataJson.path("snapshots")) {
-            if (currentSnapshotId.equals(snapshot.path("snapshot-id").asText())) {
-                manifestListPath = snapshot.path("manifest-list").asText();
+            if (currentSnapshotId.equals(JsonNodes.asText(snapshot.path("snapshot-id")))) {
+                manifestListPath = JsonNodes.asText(snapshot.path("manifest-list"));
                 break;
             }
         }
@@ -693,6 +846,7 @@ public class ExternalTableMaterializer {
             }
             authorizeIcebergObject(accountId, binding, roleSession, icebergFileLocation(manifestPath, location));
         }
+        return pin;
     }
 
     private void authorizeIcebergObject(String accountId, ExternalSchemaBinding binding,
@@ -730,7 +884,7 @@ public class ExternalTableMaterializer {
     }
 
     private String cacheKey(SpectrumSession session, ExternalSchemaBinding binding, String tableName) {
-        return session.clusterKey() + "|" + session.databaseName() + "|" + binding.schemaName() + "|" + tableName;
+        return tableKey(session.clusterKey(), session.databaseName(), binding.schemaName(), tableName);
     }
 
     private List<Partition> partitions(String accountId, ExternalSchemaBinding binding, Table table) {
@@ -878,7 +1032,8 @@ public class ExternalTableMaterializer {
      */
     private String load(BackendSql backend, SpectrumSession session, ExternalSchemaBinding binding,
                         RedshiftRoleAccess.RoleSession roleSession, Table table,
-                        List<ReadSource> sources, String loadedDefinitions, List<List<String>> deletions) {
+                        List<ReadSource> sources, String loadedDefinitions, List<List<String>> deletions,
+                        IcebergPin pin) {
         GlueTableResolver.ReadPlan plan = readPlanWithColumns(binding, table);
         String schema = quote(binding.schemaName());
         String target = schema + "." + quote(table.getName());
@@ -901,7 +1056,7 @@ public class ExternalTableMaterializer {
                     iamService.registerScratchResource(roleSession.accessKeyId(), scratchArn);
                 }
                 readWithDuckDb(session.accountId(), roleSession, table, sources,
-                        config.services().redshift().spectrumMaxRows(), scratchKey);
+                        config.services().redshift().spectrumMaxRows(), scratchKey, pin);
                 long rows;
                 String resultKey = scratchKey;
                 try (InputStream csv = RequestScopes.callAs(session.accountId(),
@@ -1087,22 +1242,24 @@ public class ExternalTableMaterializer {
 
     private void readWithDuckDb(String accountId, RedshiftRoleAccess.RoleSession roleSession,
                                 Table table, List<ReadSource> sources, long maxRows,
-                                String scratchKey) {
+                                String scratchKey, IcebergPin pin) {
         Map<String, Set<String>> columnsByObject = parquetColumnsByObject(accountId, roleSession, sources);
         List<String> selects = new ArrayList<>();
         for (ReadSource source : sources) {
             if (source.partition() == null || !source.objects().isEmpty()) {
-                selects.add(readSelect(source, fileColumns(source, columnsByObject)));
+                selects.add(readSelect(source, fileColumns(source, columnsByObject), pin));
             }
         }
         if (selects.isEmpty() && GlueTableResolver.isIcebergTable(table)) {
             GlueTableResolver.ReadPlan plan = GlueTableResolver.readPlan(table);
-            selects = List.of("SELECT " + projection(plan.columns()) + " FROM " + fromClause(plan, table));
+            selects = List.of("SELECT " + projection(plan.columns()) + " FROM " + fromClause(plan, table, pin));
         }
         String query = selects.size() == 1 ? selects.getFirst()
                 : "SELECT * FROM (" + String.join(" UNION ALL ", selects) + ") AS spectrum_partitions";
         String setup = GlueTableResolver.isIcebergTable(table) ? ICEBERG_SETUP : null;
         String outputPath = "s3://" + SCRATCH_BUCKET + "/" + scratchKey;
+        // the scan must read the metadata object that was authorized, before and after it runs
+        verifyIcebergPin(accountId, pin);
         try {
             if (s3Service.isAuthEnforced()) {
                 requireSignedSession(roleSession);
@@ -1118,6 +1275,7 @@ public class ExternalTableMaterializer {
             }
             throw exception;
         }
+        verifyIcebergPin(accountId, pin);
     }
 
     private List<Map<String, Object>> duckQuery(String accountId, RedshiftRoleAccess.RoleSession roleSession,
@@ -1257,7 +1415,7 @@ public class ExternalTableMaterializer {
                 .map(object -> "s3://" + source.location().bucket() + "/" + object.getKey()).toList();
     }
 
-    private String readSelect(ReadSource source, Set<String> fileColumns) {
+    private String readSelect(ReadSource source, Set<String> fileColumns, IcebergPin pin) {
         GlueTableResolver.ReadPlan plan = GlueTableResolver.readPlan(source.table(), objectUris(source));
         String projection;
         if (source.partition() == null) {
@@ -1280,18 +1438,52 @@ public class ExternalTableMaterializer {
             }
             projection = String.join(", ", parts);
         }
-        return "SELECT " + projection + " FROM " + fromClause(plan, source.table());
+        return "SELECT " + projection + " FROM " + fromClause(plan, source.table(), pin);
     }
 
     /**
      * An Iceberg scan reads the same glob-escaped metadata literal that the authorization queries used,
-     * so that every step sees one path and none can match a different object.
+     * so that every step sees one path and none can match a different object. It names the authorized
+     * snapshot, so a metadata object that changes underneath cannot move the scan to another one.
      */
-    private static String fromClause(GlueTableResolver.ReadPlan plan, Table table) {
+    private static String fromClause(GlueTableResolver.ReadPlan plan, Table table, IcebergPin pin) {
         if (!plan.iceberg()) {
             return plan.fromClause();
         }
-        return "iceberg_scan(" + sqlPathLiteral(GlueTableResolver.icebergMetadataLocation(table)) + ")";
+        return "iceberg_scan(" + sqlPathLiteral(GlueTableResolver.icebergMetadataLocation(table))
+                + snapshotArgument(pin) + ")";
+    }
+
+    private static String snapshotArgument(IcebergPin pin) {
+        return pin == null || pin.snapshotId() == null ? "" : ", snapshot_from_id = " + pin.snapshotId();
+    }
+
+    /**
+     * Redshift revalidates an Iceberg root metadata file with a HEAD request and drops what it cached when
+     * the object changed. The pinned metadata is held to the same standard: a changed object fails the query
+     * instead of letting the scan run against, or publish, a snapshot that was not authorized.
+     */
+    private void verifyIcebergPin(String accountId, IcebergPin pin) {
+        if (pin == null) {
+            return;
+        }
+        S3Object current;
+        try {
+            current = RequestScopes.callAs(accountId,
+                    () -> s3Service.headObject(pin.metadata().bucket(), pin.metadata().key()));
+        } catch (AwsException exception) {
+            if ("NoSuchKey".equals(exception.getErrorCode())) {
+                throw new SpectrumSqlException("XX000", "Iceberg table metadata changed while the query was running");
+            }
+            throw exception;
+        }
+        if (!Objects.equals(pin.eTag(), current.getETag())) {
+            throw new SpectrumSqlException("XX000", "Iceberg table metadata changed while the query was running");
+        }
+    }
+
+    /** The root metadata object and the snapshot that were authorized, which the scan must not leave. */
+    private record IcebergPin(S3Location metadata, String eTag, Long snapshotId) {
     }
 
     private static String dataProjection(Column column, Set<String> fileColumns) {

@@ -1,9 +1,10 @@
 package io.floci.aws.testing;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.services.sqs.SqsService;
 import io.restassured.response.Response;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -29,7 +30,7 @@ public final class StepFunctionsTestClient {
              "Principal":{"Service":"lambda.amazonaws.com"}}]}
             """;
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
     private static final long POLL_MILLIS = 25;
 
     private final int port;
@@ -41,9 +42,13 @@ public final class StepFunctionsTestClient {
     }
 
     public static String allow(String resource, String... actions) {
+        return policy(List.of(Map.of("Effect", "Allow", "Action", List.of(actions), "Resource", resource)));
+    }
+
+    /** A policy document holding {@code statements}. */
+    public static String policy(List<Map<String, Object>> statements) {
         try {
-            return MAPPER.writeValueAsString(Map.of("Version", "2012-10-17", "Statement", List.of(
-                    Map.of("Effect", "Allow", "Action", List.of(actions), "Resource", resource))));
+            return MAPPER.writeValueAsString(Map.of("Version", "2012-10-17", "Statement", statements));
         } catch (Exception e) {
             throw new IllegalStateException(e);
         }
@@ -51,6 +56,24 @@ public final class StepFunctionsTestClient {
 
     public String role(String account, String namePrefix, String trust, String policy) {
         return EnforcementFixtures.createRole(cleanup, port, account, "/", namePrefix + UUID.randomUUID(), trust, policy);
+    }
+
+    /** A bucket {@code account} creates in {@code region}, removed again by {@code cleanup}. */
+    public String bucket(String account, String region, String namePrefix) {
+        String name = namePrefix + UUID.randomUUID();
+        String authorization = auth(account, region, "s3");
+        given().port(port).header("Authorization", authorization)
+                .body("us-east-1".equals(region) ? "" : "<CreateBucketConfiguration><LocationConstraint>" + region
+                        + "</LocationConstraint></CreateBucketConfiguration>")
+                .put("/" + name).then().statusCode(200);
+        cleanup.register(() -> EnforcementFixtures.removeBucket(port, authorization, name));
+        return name;
+    }
+
+    /** Puts {@code policy} on {@code bucket} as {@code account}. */
+    public void setBucketPolicy(String account, String bucket, String policy) {
+        given().port(port).header("Authorization", auth(account, "s3")).body(policy)
+                .queryParam("policy", "").put("/" + bucket).then().statusCode(200);
     }
 
     public SqsTestQueue queue(SqsService service, String account, String region, String namePrefix) {
@@ -80,6 +103,27 @@ public final class StepFunctionsTestClient {
         return given().port(port).header("Authorization", auth(account, signingName))
                 .header("X-Amz-Target", target)
                 .contentType(contentType).body(MAPPER.valueToTree(body).toString()).post("/");
+    }
+
+    /** A KMS request that must succeed. */
+    public Response kms(String account, String operation, Map<String, ?> body) {
+        Response response = json(account, "kms", "TrentService." + operation, "application/x-amz-json-1.1", body);
+        response.then().statusCode(200);
+        return response;
+    }
+
+    /** Creates a customer managed key, whose deletion the end of the test schedules, and returns its ARN. */
+    public String customerManagedKey(String account) {
+        String key = kms(account, "CreateKey", Map.of()).jsonPath().getString("KeyMetadata.Arn");
+        cleanup.register(() -> kms(account, "ScheduleKeyDeletion", Map.of("KeyId", key, "PendingWindowInDays", 7)));
+        return key;
+    }
+
+    /** Encrypts {@code machine}, whose definition stays {@code definition}, with the KMS key {@code key}. */
+    public void encrypt(String account, String machine, String definition, String key) {
+        request(account, "UpdateStateMachine", Map.of("stateMachineArn", machine, "definition", definition,
+                "encryptionConfiguration", Map.of("type", "CUSTOMER_MANAGED_KMS_KEY", "kmsKeyId", key)))
+                .then().statusCode(200);
     }
 
     /** Creates a state machine in us-east-1, which the end of the test stops and deletes. */
@@ -135,7 +179,7 @@ public final class StepFunctionsTestClient {
         history.then().statusCode(200);
         List<JsonNode> events = new ArrayList<>();
         for (JsonNode event : MAPPER.readTree(history.asString()).path("events")) {
-            if (type.equals(event.path("type").asText())) {
+            if (type.equals(event.path("type").asString())) {
                 events.add(event);
             }
         }

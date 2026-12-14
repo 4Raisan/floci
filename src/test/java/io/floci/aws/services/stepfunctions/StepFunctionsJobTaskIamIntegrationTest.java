@@ -1,7 +1,6 @@
 package io.floci.aws.services.stepfunctions;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.testing.EnforcementFixtures;
 import io.floci.aws.testing.IamEnforcementProfile;
 import io.floci.aws.testing.PartitionCleanup;
@@ -21,6 +20,8 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.net.URI;
 import java.time.Duration;
@@ -33,6 +34,8 @@ import java.util.stream.Stream;
 import static io.floci.aws.testing.EnforcementFixtures.auth;
 import static io.floci.aws.testing.StepFunctionsTestClient.LAMBDA_TRUST;
 import static io.floci.aws.testing.StepFunctionsTestClient.STATES_TRUST;
+import static io.floci.aws.testing.StepFunctionsTestClient.allow;
+import static io.floci.aws.testing.StepFunctionsTestClient.policy;
 import static io.floci.aws.testing.StepFunctionsTestClient.trusting;
 import static io.restassured.RestAssured.given;
 import static org.awaitility.Awaitility.await;
@@ -52,11 +55,14 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 class StepFunctionsJobTaskIamIntegrationTest {
     private static final String ACCOUNT = "000000000471";
     private static final String REGION = "us-east-1";
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
     private static final String EMR_SERVERLESS_TRUST = """
             {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole",
              "Principal":{"Service":"emr-serverless.amazonaws.com"}}]}
             """;
+    private static final String ECS_TASKS_TRUST = trust("ecs-tasks.amazonaws.com");
+    private static final String EMR_TRUST = trust("elasticmapreduce.amazonaws.com");
+    private static final String EC2_TRUST = trust("ec2.amazonaws.com");
     private static final String READ_ONLY = allow("*", "sns:ListTopics");
     private static final String ASSUME = allow("*", "sts:AssumeRole");
     private static final String ALLOW_ALL =
@@ -198,7 +204,7 @@ class StepFunctionsJobTaskIamIntegrationTest {
         assertEquals("SUCCEEDED", completed.jsonPath().getString("status"), completed.asString());
         target.reached().check();
         assertEquals(taskRole, eventsOfType(execution, "TaskScheduled").getFirst()
-                .path("taskScheduledEventDetails").path("taskCredentials").path("roleArn").asText());
+                .path("taskScheduledEventDetails").path("taskCredentials").path("roleArn").asString());
     }
 
     @ParameterizedTest
@@ -231,6 +237,192 @@ class StepFunctionsJobTaskIamIntegrationTest {
         assertTrue(cause.contains("iam:PassRole") && cause.contains(target.arguments().get("ExecutionRoleArn").toString()),
                 cause);
         target.notReached().check();
+    }
+
+    /**
+     * A task started from a definition with a task role passes it to ECS, as a direct {@code RunTask} does, so the role
+     * the task runs as needs {@code iam:PassRole} on it beside {@code ecs:RunTask}, which the CDK grants.
+     */
+    @Test
+    void aRunTaskNeedsPassRoleOnItsTaskDefinitionsRole() throws Exception {
+        String taskRole = role(ECS_TASKS_TRUST, READ_ONLY);
+        String family = "sfn-jobs-" + UUID.randomUUID();
+        ecs("RegisterTaskDefinition", Map.of("family", family, "taskRoleArn", taskRole, "containerDefinitions",
+                List.of(Map.of("name", "runner", "image", "floci-test/runner:latest", "memory", 128))))
+                .then().statusCode(200);
+        cleanup.register(() -> {
+            ecs("DeregisterTaskDefinition", Map.of("taskDefinition", family + ":1")).then().statusCode(200);
+            ecs("DeleteTaskDefinitions", Map.of("taskDefinitions", List.of(family + ":1"))).then().statusCode(200);
+        });
+        String cluster = ecsCluster();
+        Map<String, Object> task = task("ecs:runTask", Map.of("Cluster", cluster, "TaskDefinition", family));
+        Map<String, Object> runTask = Map.of("Effect", "Allow", "Action", List.of("ecs:RunTask"),
+                "Resource", List.of(taskDefinitionArn(family, 1)));
+
+        Response refused = terminal(start(machine(task, role(STATES_TRUST, policy(List.of(runTask)))), "{}"));
+        assertFailed(refused, "ECS.AccessDeniedException");
+        String cause = refused.jsonPath().getString("cause");
+        assertTrue(cause.contains("iam:PassRole") && cause.contains(taskRole), cause);
+        assertEquals(List.of(), runningTasks(cluster));
+
+        Response allowed = terminal(start(machine(task, role(STATES_TRUST, policy(List.of(runTask,
+                Map.of("Effect", "Allow", "Action", List.of("iam:PassRole"), "Resource", List.of(taskRole)))))), "{}"));
+        assertEquals("SUCCEEDED", allowed.jsonPath().getString("status"), allowed.asString());
+        assertEquals(1, runningTasks(cluster).size());
+    }
+
+    /**
+     * A cluster passes its service role to EMR and the role of its instance profile to EC2, so the role the task runs as
+     * needs {@code iam:PassRole} on both, which the CDK grants, and AWS's managed EMR policy grants for those services.
+     */
+    @Test
+    void createClusterNeedsPassRoleOnItsServiceRoleAndItsInstanceProfilesRole() throws Exception {
+        String serviceRole = role(EMR_TRUST, READ_ONLY);
+        String clusterRole = role(EC2_TRUST, READ_ONLY);
+        String profile = instanceProfile(clusterRole);
+        Target untagged = createClusterTarget();
+        Map<String, Object> arguments = new LinkedHashMap<>(untagged.arguments());
+        arguments.put("ServiceRole", serviceRole.substring(serviceRole.lastIndexOf('/') + 1));
+        arguments.put("JobFlowRole", profile);
+        Target target = new Target(untagged.integration(), untagged.error(), untagged.resourceArn(), arguments,
+                untagged.reached(), untagged.notReached(), untagged.actions());
+        Map<String, Object> runJobFlow = Map.of("Effect", "Allow", "Action", List.of("elasticmapreduce:RunJobFlow"),
+                "Resource", List.of(ANY_RESOURCE));
+        Map<String, Object> passService = Map.of("Effect", "Allow", "Action", List.of("iam:PassRole"),
+                "Resource", List.of(serviceRole), "Condition",
+                Map.of("StringEquals", Map.of("iam:PassedToService", "elasticmapreduce.amazonaws.com")));
+
+        Response refused = terminal(start(machine(jsonPathTask(target, null), role(STATES_TRUST,
+                policy(List.of(runJobFlow, passService)))), "{}"));
+        assertFailed(refused, target.error());
+        String cause = refused.jsonPath().getString("cause");
+        assertTrue(cause.contains("iam:PassRole") && cause.contains(clusterRole), cause);
+        target.notReached().check();
+
+        Response created = terminal(start(machine(jsonPathTask(target, null), role(STATES_TRUST, policy(List.of(
+                runJobFlow, passService, Map.of("Effect", "Allow", "Action", List.of("iam:PassRole"),
+                        "Resource", List.of(clusterRole), "Condition",
+                        Map.of("StringEquals", Map.of("iam:PassedToService", "ec2.amazonaws.com"))))))), "{}"));
+        assertEquals("SUCCEEDED", created.jsonPath().getString("status"), created.asString());
+        target.reached().check();
+    }
+
+    /**
+     * Tags a task is started with need {@code ecs:TagResource}, with {@code RunTask} as {@code ecs:CreateAction}, as a
+     * direct {@code RunTask} does, and {@code RunTask} itself is checked with them: a role allowed {@code RunTask} alone
+     * is refused and starts nothing.
+     */
+    @Test
+    void tagsARunTaskSendsNeedTagResource() throws Exception {
+        String family = "sfn-jobs-" + UUID.randomUUID();
+        ecs("RegisterTaskDefinition", Map.of("family", family, "containerDefinitions",
+                List.of(Map.of("name", "runner", "image", "floci-test/runner:latest", "memory", 128))))
+                .then().statusCode(200);
+        cleanup.register(() -> {
+            ecs("DeregisterTaskDefinition", Map.of("taskDefinition", family + ":1")).then().statusCode(200);
+            ecs("DeleteTaskDefinitions", Map.of("taskDefinitions", List.of(family + ":1"))).then().statusCode(200);
+        });
+        String cluster = ecsCluster();
+        Map<String, Object> task = task("ecs:runTask", Map.of("Cluster", cluster, "TaskDefinition", family,
+                "Tags", List.of(Map.of("Key", "team", "Value", "data"))));
+        Map<String, Object> runTask = Map.of("Effect", "Allow", "Action", List.of("ecs:RunTask"),
+                "Resource", List.of(taskDefinitionArn(family, 1)), "Condition",
+                Map.of("StringEquals", Map.of("aws:RequestTag/team", "data")));
+
+        Response refused = terminal(start(machine(task, role(STATES_TRUST, policy(List.of(runTask)))), "{}"));
+        assertFailed(refused, "ECS.AccessDeniedException");
+        assertTrue(refused.jsonPath().getString("cause").contains("ecs:TagResource"), refused.asString());
+        assertEquals(List.of(), runningTasks(cluster));
+
+        Response allowed = terminal(start(machine(task, role(STATES_TRUST, policy(List.of(runTask,
+                Map.of("Effect", "Allow", "Action", List.of("ecs:TagResource"), "Resource", List.of(ANY_RESOURCE),
+                        "Condition", Map.of("StringEquals", Map.of("ecs:CreateAction", "RunTask"))))))), "{}"));
+        assertEquals("SUCCEEDED", allowed.jsonPath().getString("status"), allowed.asString());
+        List<String> launched = runningTasks(cluster);
+        assertEquals(1, launched.size());
+        // The tags checked are the ones the task gets, as a direct RunTask's are.
+        Response described = ecs("DescribeTasks", Map.of("cluster", cluster, "tasks", launched,
+                "include", List.of("TAGS")));
+        described.then().statusCode(200);
+        assertEquals(List.of(Map.of("key", "team", "value", "data")), described.jsonPath().getList("tasks[0].tags"),
+                described.asString());
+    }
+
+    /**
+     * A task that sends tags and propagates its task definition's is checked for the tags it sends alone, as a direct
+     * RunTask is: {@code aws:TagKeys} names only those, so a policy allowing no other key holds. The task carries
+     * both, the request's value winning on a key in both, as a direct RunTask's does.
+     */
+    @Test
+    void aRunTaskPropagatingItsDefinitionsTagsIsCheckedForItsOwnAndCarriesBoth() throws Exception {
+        String family = "sfn-jobs-" + UUID.randomUUID();
+        ecs("RegisterTaskDefinition", Map.of("family", family, "containerDefinitions",
+                List.of(Map.of("name", "runner", "image", "floci-test/runner:latest", "memory", 128)),
+                "tags", List.of(Map.of("key", "owner", "value", "platform"), Map.of("key", "team", "value", "definition"))))
+                .then().statusCode(200);
+        cleanup.register(() -> {
+            ecs("DeregisterTaskDefinition", Map.of("taskDefinition", family + ":1")).then().statusCode(200);
+            ecs("DeleteTaskDefinitions", Map.of("taskDefinitions", List.of(family + ":1"))).then().statusCode(200);
+        });
+        String cluster = ecsCluster();
+        Map<String, Object> task = task("ecs:runTask", Map.of("Cluster", cluster, "TaskDefinition", family,
+                "PropagateTags", "TASK_DEFINITION", "Tags", List.of(Map.of("Key", "team", "Value", "data"))));
+        Map<String, Object> onlyTeam = Map.of("ForAllValues:StringEquals", Map.of("aws:TagKeys", List.of("team")),
+                "StringEquals", Map.of("aws:RequestTag/team", "data"));
+        Map<String, Object> runTask = Map.of("Effect", "Allow", "Action", List.of("ecs:RunTask"),
+                "Resource", List.of(taskDefinitionArn(family, 1)), "Condition", onlyTeam);
+
+        Response refused = terminal(start(machine(task, role(STATES_TRUST, policy(List.of(runTask)))), "{}"));
+        assertFailed(refused, "ECS.AccessDeniedException");
+        assertTrue(refused.jsonPath().getString("cause").contains("ecs:TagResource"), refused.asString());
+        assertEquals(List.of(), runningTasks(cluster));
+
+        Response allowed = terminal(start(machine(task, role(STATES_TRUST, policy(List.of(runTask,
+                Map.of("Effect", "Allow", "Action", List.of("ecs:TagResource"), "Resource", List.of(ANY_RESOURCE),
+                        "Condition", onlyTeam))))), "{}"));
+        assertEquals("SUCCEEDED", allowed.jsonPath().getString("status"), allowed.asString());
+        List<String> launched = runningTasks(cluster);
+        assertEquals(1, launched.size());
+        Response described = ecs("DescribeTasks", Map.of("cluster", cluster, "tasks", launched,
+                "include", List.of("TAGS")));
+        described.then().statusCode(200);
+        Map<String, String> tags = new LinkedHashMap<>();
+        for (Map<String, String> tag : described.jsonPath().<Map<String, String>>getList("tasks[0].tags")) {
+            tags.put(tag.get("key"), tag.get("value"));
+        }
+        assertEquals(Map.of("owner", "platform", "team", "data"), tags, described.asString());
+    }
+
+    /**
+     * Tags a cluster is created with need {@code elasticmapreduce:AddTags}, as a direct {@code RunJobFlow} does, and
+     * {@code RunJobFlow} itself is checked with them: a role allowed {@code RunJobFlow} alone is refused and creates
+     * nothing.
+     */
+    @Test
+    void tagsAClusterIsCreatedWithNeedAddTags() throws Exception {
+        Target untagged = createClusterTarget();
+        Map<String, Object> arguments = new LinkedHashMap<>(untagged.arguments());
+        arguments.put("Tags", List.of(Map.of("Key", "team", "Value", "data")));
+        Target target = new Target(untagged.integration(), untagged.error(), untagged.resourceArn(), arguments,
+                untagged.reached(), untagged.notReached(), untagged.actions());
+
+        Response refused = terminal(start(machine(jsonPathTask(target, null), role(STATES_TRUST, target.grant())), "{}"));
+        assertFailed(refused, target.error());
+        assertTrue(refused.jsonPath().getString("cause").contains("elasticmapreduce:AddTags"), refused.asString());
+        target.notReached().check();
+
+        Response created = terminal(start(machine(jsonPathTask(target, null), role(STATES_TRUST, policy(List.of(
+                Map.of("Effect", "Allow", "Action", List.of("elasticmapreduce:RunJobFlow"),
+                        "Resource", List.of(ANY_RESOURCE),
+                        "Condition", Map.of("StringEquals", Map.of("aws:RequestTag/team", "data"))),
+                Map.of("Effect", "Allow", "Action", List.of("elasticmapreduce:AddTags"),
+                        "Resource", List.of(ANY_RESOURCE)))))), "{}"));
+        assertEquals("SUCCEEDED", created.jsonPath().getString("status"), created.asString());
+        target.reached().check();
+        // The tags checked are the ones the cluster gets, as a direct RunJobFlow's are.
+        JsonNode cluster = describeCluster(clusterIdsNamed(arguments.get("Name").toString()).getFirst());
+        assertEquals(MAPPER.valueToTree(List.of(Map.of("Key", "team", "Value", "data"))), cluster.path("Tags"),
+                cluster.toString());
     }
 
     /**
@@ -271,13 +463,21 @@ class StepFunctionsJobTaskIamIntegrationTest {
         target.notReached().check();
     }
 
+    /**
+     * A refusal is caught under its own error name for every integration. The Retry path in front of
+     * the Catch is the same for all of them and costs a real one-second interval, so one integration
+     * proves it.
+     */
     @ParameterizedTest
     @MethodSource("eachIntegration")
     void aRefusalCanBeRetriedAndCaught(String integration) throws Exception {
         Target target = target(integration);
         Map<String, Object> task = new LinkedHashMap<>(jsonPathTask(target, null));
-        task.put("Retry", List.of(Map.of("ErrorEquals", List.of(target.error()), "IntervalSeconds", 1,
-                "BackoffRate", 1.0, "MaxAttempts", 1)));
+        boolean retried = eachIntegration().findFirst().orElseThrow().equals(integration);
+        if (retried) {
+            task.put("Retry", List.of(Map.of("ErrorEquals", List.of(target.error()), "IntervalSeconds", 1,
+                    "BackoffRate", 1.0, "MaxAttempts", 1)));
+        }
         task.put("Catch", List.of(Map.of("ErrorEquals", List.of(target.error()), "Next", "Recovered")));
         String definition = MAPPER.writeValueAsString(Map.of("StartAt", "Send", "States", Map.of("Send", task,
                 "Recovered", Map.of("Type", "Pass", "End", true))));
@@ -286,9 +486,9 @@ class StepFunctionsJobTaskIamIntegrationTest {
         Response completed = terminal(execution);
 
         assertEquals("SUCCEEDED", completed.jsonPath().getString("status"), completed.asString());
-        assertEquals(2, eventsOfType(execution, "TaskFailed").size());
+        assertEquals(retried ? 2 : 1, eventsOfType(execution, "TaskFailed").size());
         assertEquals(target.error(), eventsOfType(execution, "TaskFailed").getLast()
-                .path("taskFailedEventDetails").path("error").asText());
+                .path("taskFailedEventDetails").path("error").asString());
     }
 
     /** A family is the revision it would run: the grant on that revision is what counts, however it is named. */
@@ -344,11 +544,17 @@ class StepFunctionsJobTaskIamIntegrationTest {
         assertEquals("SUCCEEDED", allowed.jsonPath().getString("status"), allowed.asString());
     }
 
+    /**
+     * A definition ECS does not have is checked as the call made directly checks it, on any revision of its family:
+     * a role allowed nothing is refused, and one allowed {@code ecs:RunTask} gets ECS's own answer.
+     */
     @Test
-    void aTaskDefinitionEcsDoesNotHaveIsLeftToEcs() throws Exception {
+    void aTaskDefinitionEcsDoesNotHaveIsCheckedAsTheDirectCallIs() throws Exception {
         Map<String, Object> task = task("ecs:runTask", Map.of("TaskDefinition", "no-such-family-" + UUID.randomUUID()));
 
-        assertFailed(terminal(start(machine(task, role(STATES_TRUST, READ_ONLY)), "{}")), "ECS.ClientException");
+        assertFailed(terminal(start(machine(task, role(STATES_TRUST, READ_ONLY)), "{}")), "ECS.AccessDeniedException");
+        assertFailed(terminal(start(machine(task, role(STATES_TRUST, allow("*", "ecs:RunTask"))), "{}")),
+                "ECS.ClientException");
     }
 
     /** {@code .sync} needs the starting call alone: the wait reads what the task launched with no Describe grant. */
@@ -451,7 +657,10 @@ class StepFunctionsJobTaskIamIntegrationTest {
         target.notReached().check();
     }
 
-    /** The service ARN's own cluster is not what {@code UpdateService} reads: the task acts on the request's. */
+    /**
+     * The service ARN's own cluster is not what {@code UpdateService} reads: the task acts on the service of that name
+     * in the request's cluster. The request names both, so the task needs the action on both, as the direct call does.
+     */
     @Test
     void updateServiceIsEvaluatedOnTheServiceItActsOn() throws Exception {
         String family = family();
@@ -468,7 +677,15 @@ class StepFunctionsJobTaskIamIntegrationTest {
         assertTrue(refused.jsonPath().getString("cause").contains(inOther), refused.asString());
         assertEquals(0, desiredCount(other, name));
 
-        Response allowed = terminal(start(machine(task, role(STATES_TRUST, allow(inOther, "ecs:UpdateService"))), "{}"));
+        Response onlyActedOn = terminal(start(machine(task, role(STATES_TRUST, allow(inOther, "ecs:UpdateService"))),
+                "{}"));
+        assertFailed(onlyActedOn, "Ecs.AccessDeniedException");
+        assertTrue(onlyActedOn.jsonPath().getString("cause").contains(inNamed), onlyActedOn.asString());
+        assertEquals(0, desiredCount(other, name));
+
+        Response allowed = terminal(start(machine(task, role(STATES_TRUST,
+                policy(List.of(Map.of("Effect", "Allow", "Action", List.of("ecs:UpdateService"),
+                        "Resource", List.of(inNamed, inOther)))))), "{}"));
         assertEquals("SUCCEEDED", allowed.jsonPath().getString("status"), allowed.asString());
         assertEquals(1, desiredCount(other, name));
         assertEquals(0, desiredCount(named, name));
@@ -493,21 +710,30 @@ class StepFunctionsJobTaskIamIntegrationTest {
         assertEquals(2, MAPPER.readTree(allowed.jsonPath().getString("output")).path("Services").size());
     }
 
-    /** What a service does not have reaches nothing: a role allowed nothing gets the service's own answer. */
+    /**
+     * A service or a cluster ECS does not have is checked as the call made directly checks it, on the ARN the request
+     * names: a role allowed nothing is refused, and one allowed the action gets ECS's own answer.
+     */
     @Test
-    void aServiceEcsDoesNotHaveIsLeftToEcs() throws Exception {
+    void aServiceEcsDoesNotHaveIsCheckedAsTheDirectCallIs() throws Exception {
         String cluster = ecsCluster();
-        String role = role(STATES_TRUST, READ_ONLY);
+        String nothing = role(STATES_TRUST, READ_ONLY);
+        Map<String, Object> noService = task("aws-sdk:ecs:updateService",
+                Map.of("Cluster", cluster, "Service", "no-such-service"));
+        assertFailed(terminal(start(machine(noService, nothing), "{}")), "Ecs.AccessDeniedException");
+        assertFailed(terminal(start(machine(task("aws-sdk:ecs:describeServices",
+                Map.of("Cluster", cluster, "Services", List.of("no-such-service"))), nothing), "{}")),
+                "Ecs.AccessDeniedException");
 
-        assertFailed(terminal(start(machine(task("aws-sdk:ecs:updateService",
-                Map.of("Cluster", cluster, "Service", "no-such-service")), role), "{}")), "Ecs.ServiceNotFoundException");
+        String role = role(STATES_TRUST, allow("*", "ecs:UpdateService", "ecs:DescribeServices"));
+        assertFailed(terminal(start(machine(noService, role), "{}")), "Ecs.ServiceNotFoundException");
         assertFailed(terminal(start(machine(task("aws-sdk:ecs:updateService",
                 Map.of("Cluster", "no-such-cluster", "Service", "any")), role), "{}")), "Ecs.ClusterNotFoundException");
         Response described = terminal(start(machine(task("aws-sdk:ecs:describeServices",
                 Map.of("Cluster", cluster, "Services", List.of("no-such-service"))), role), "{}"));
         assertEquals("SUCCEEDED", described.jsonPath().getString("status"), described.asString());
         assertEquals("MISSING", MAPPER.readTree(described.jsonPath().getString("output"))
-                .path("Failures").get(0).path("Reason").asText());
+                .path("Failures").get(0).path("Reason").asString());
     }
 
     /** A form or an API the integration does not serve keeps its existing answer, whatever the role may do. */
@@ -669,8 +895,8 @@ class StepFunctionsJobTaskIamIntegrationTest {
         String id = emrCluster(GROUPS);
         return new Target("elasticmapreduce:terminateCluster", "EMR.AccessDeniedException", emrClusterArn(id),
                 Map.of("ClusterId", id),
-                () -> assertTrue(describeCluster(id).path("Status").path("State").asText().startsWith("TERMINAT")),
-                () -> assertEquals("WAITING", describeCluster(id).path("Status").path("State").asText()),
+                () -> assertTrue(describeCluster(id).path("Status").path("State").asString().startsWith("TERMINAT")),
+                () -> assertEquals("WAITING", describeCluster(id).path("Status").path("State").asString()),
                 "elasticmapreduce:TerminateJobFlows");
     }
 
@@ -849,7 +1075,7 @@ class StepFunctionsJobTaskIamIntegrationTest {
             emr("SetTerminationProtection", Map.of("JobFlowIds", List.of(id), "TerminationProtected", false));
             emr("TerminateJobFlows", Map.of("JobFlowIds", List.of(id))).then().statusCode(200);
         });
-        awaiting("cluster " + id).until(() -> "WAITING".equals(describeCluster(id).path("Status").path("State").asText()));
+        awaiting("cluster " + id).until(() -> "WAITING".equals(describeCluster(id).path("Status").path("State").asString()));
         return id;
     }
 
@@ -940,6 +1166,23 @@ class StepFunctionsJobTaskIamIntegrationTest {
                 .getString("jobRun.state");
     }
 
+    /** An instance profile holding {@code roleArn}, removed again by the cleanup. */
+    private String instanceProfile(String roleArn) {
+        String name = "sfn-jobs-" + UUID.randomUUID();
+        String authorization = auth(ACCOUNT, "iam");
+        iam(authorization, "CreateInstanceProfile", Map.of("InstanceProfileName", name));
+        cleanup.register(() -> EnforcementFixtures.removeInstanceProfile(baseUri.getPort(), authorization, name));
+        iam(authorization, "AddRoleToInstanceProfile", Map.of("InstanceProfileName", name,
+                "RoleName", roleArn.substring(roleArn.lastIndexOf('/') + 1)));
+        return name;
+    }
+
+    private void iam(String authorization, String action, Map<String, String> parameters) {
+        given().port(baseUri.getPort()).header("Authorization", authorization)
+                .contentType("application/x-www-form-urlencoded").formParam("Action", action)
+                .formParam("Version", "2010-05-08").formParams(parameters).post("/").then().statusCode(200);
+    }
+
     private String jobRole() {
         return role(EMR_SERVERLESS_TRUST, READ_ONLY);
     }
@@ -972,27 +1215,18 @@ class StepFunctionsJobTaskIamIntegrationTest {
         return task;
     }
 
-    private static String allow(String resource, String... actions) {
-        return policy(List.of(Map.of("Effect", "Allow", "Action", List.of(actions), "Resource", List.of(resource))));
-    }
-
-    private static String policy(List<Map<String, Object>> statements) {
-        try {
-            return MAPPER.writeValueAsString(Map.of("Version", "2012-10-17", "Statement", statements));
-        } catch (Exception e) {
-            throw new IllegalStateException(e);
-        }
-    }
-
-
     private static void assertFailed(Response completed, String error) {
         assertEquals("FAILED", completed.jsonPath().getString("status"), completed.asString());
         assertEquals(error, completed.jsonPath().getString("error"), completed.asString());
     }
 
+    private static String trust(String service) {
+        return "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"sts:AssumeRole\","
+                + "\"Principal\":{\"Service\":\"" + service + "\"}}]}";
+    }
+
     private String role(String trust, String policy) {
-        return EnforcementFixtures.createRole(cleanup, baseUri.getPort(), ACCOUNT, "/",
-                "sfn-jobs-" + UUID.randomUUID(), trust, policy);
+        return sfn().role(ACCOUNT, "sfn-jobs-", trust, policy);
     }
 
     private String machine(Map<String, Object> task, String role) throws Exception {

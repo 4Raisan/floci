@@ -10,6 +10,7 @@ import com.github.dockerjava.api.command.ExecStartCmd;
 import com.github.dockerjava.api.command.InspectContainerCmd;
 import com.github.dockerjava.api.command.InspectContainerResponse;
 import com.github.dockerjava.api.command.ListContainersCmd;
+import com.github.dockerjava.api.command.WaitContainerCmd;
 import com.github.dockerjava.api.exception.NotFoundException;
 import com.github.dockerjava.api.model.AccessMode;
 import com.github.dockerjava.api.model.ContainerConfig;
@@ -18,8 +19,11 @@ import com.github.dockerjava.api.model.Mount;
 import com.github.dockerjava.api.model.MountType;
 import com.github.dockerjava.api.model.StreamType;
 import com.github.dockerjava.api.model.VersionComponent;
+import com.github.dockerjava.transport.DockerHttpClient;
+import com.google.common.net.UrlEscapers;
 import io.floci.aws.config.EmulatorConfig;
-import io.floci.aws.core.common.RequestScopes;
+import io.floci.aws.config.TlsCertificateManager;
+import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.dns.EmbeddedDnsServer;
 import io.floci.aws.core.common.docker.ContainerBuilder;
 import io.floci.aws.core.common.docker.ContainerEngineDetector;
@@ -28,9 +32,11 @@ import io.floci.aws.core.common.docker.ContainerLogStreamer;
 import io.floci.aws.core.common.docker.ContainerReachableEndpoint;
 import io.floci.aws.core.common.docker.ContainerSpec;
 import io.floci.aws.core.common.docker.CurrentContainerNetworkResolver;
+import io.floci.aws.core.common.docker.DockerExitEvents;
 import io.floci.aws.core.common.docker.DockerHostResolver;
-import io.floci.aws.core.common.docker.LaunchedContainerAwsEnv;
+import io.floci.aws.services.cloudwatch.logs.CloudWatchLogsContainerLogSink;
 import io.floci.aws.services.cloudwatch.logs.CloudWatchLogsService;
+import io.floci.aws.services.common.container.LaunchedContainerAwsEnv;
 import io.floci.aws.services.ec2.Ec2Service;
 import io.floci.aws.services.ecr.registry.EcrRegistryManager;
 import io.floci.aws.services.iam.model.SessionCreds;
@@ -41,6 +47,7 @@ import io.floci.aws.services.lambda.model.LambdaFunction;
 import io.floci.aws.services.lambda.model.LambdaLayerVersion;
 import io.floci.aws.services.lambda.runtime.RuntimeApiServer;
 import io.floci.aws.services.lambda.runtime.RuntimeApiServerFactory;
+import io.floci.aws.testing.ParallelLocks;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
@@ -48,6 +55,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -55,8 +64,6 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.Mock;
-import org.mockito.MockMakers;
-import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.io.ByteArrayInputStream;
@@ -68,6 +75,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -78,7 +86,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import static io.floci.aws.testing.DockerDaemonVersionFixtures.stubDaemonVersion;
@@ -93,10 +100,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
+@ResourceLock(value = ParallelLocks.PORTS, mode = ResourceAccessMode.READ)
 class ContainerLauncherTest {
 
     @Mock ContainerLifecycleManager lifecycleManager;
@@ -109,6 +118,8 @@ class ContainerLauncherTest {
     @Mock EmbeddedDnsServer embeddedDnsServer;
     @Mock RuntimeApiServer runtimeApiServer;
     @Mock DockerClient dockerClient;
+    @Mock DockerClient streamingDockerClient;
+    @Mock DockerHttpClient dockerHttp;
     @Mock LambdaExecutionRoleCredentials executionRoleCredentials;
     @Mock LambdaLayerService layerService;
     @Mock Ec2Service ec2Service;
@@ -117,6 +128,7 @@ class ContainerLauncherTest {
     Path tempDir;
 
     ContainerLauncher launcher;
+    RegionResolver regionResolver = new RegionResolver("us-east-1", "000000000000");
     /** Collects remote paths passed to withRemotePath across all copy mocks. */
     final List<String> capturedRemotePaths = new ArrayList<>();
     String capturedRuntimeBootstrap;
@@ -136,6 +148,11 @@ class ContainerLauncherTest {
         when(lambda.dockerNetwork()).thenReturn(Optional.empty());
         lenient().when(lambda.extraHosts()).thenReturn(Optional.empty());
         lenient().when(lambda.awsConfigPath()).thenReturn(Optional.empty());
+        // The hot-reload directories the tests below mount, checked again at every launch.
+        EmulatorConfig.LambdaServiceConfig.HotReload hotReload = mock(EmulatorConfig.LambdaServiceConfig.HotReload.class);
+        lenient().when(lambda.hotReload()).thenReturn(hotReload);
+        lenient().when(hotReload.enabled()).thenReturn(true);
+        lenient().when(hotReload.allowedPaths()).thenReturn(Optional.of(List.of("/home/ci/code", tempDir.toString())));
         when(config.docker()).thenReturn(docker);
         when(docker.logMaxSize()).thenReturn("10m");
         when(docker.logMaxFile()).thenReturn("3");
@@ -256,9 +273,10 @@ class ContainerLauncherTest {
                 new ContainerReachableEndpoint(config, dockerHostResolver, embeddedDnsServer, null, 4566);
         ContainerLauncher backgroundLauncher = new ContainerLauncher(
                 new ContainerBuilder(config, dockerHostResolver, embeddedDnsServer),
-                lifecycleManager, logStreamer, imageResolver, runtimeApiServerFactory,
-                dockerHostResolver, config, ecrRegistryManager, layers,
-                new LaunchedContainerAwsEnv(endpoint), executionRoleCredentials, ec2Service);
+                lifecycleManager, streamingDockerClient, dockerHttp, logStreamer, imageResolver, runtimeApiServerFactory,
+                dockerHostResolver, config, regionResolver, ecrRegistryManager, layers,
+                new LaunchedContainerAwsEnv(endpoint), executionRoleCredentials, ec2Service,
+                mock(DockerExitEvents.class));
         LambdaFunction fn = new LambdaFunction();
         fn.setFunctionName("background-layer");
         fn.setFunctionArn("arn:aws:lambda:" + region + ":" + account + ":function:background-layer");
@@ -390,6 +408,7 @@ class ContainerLauncherTest {
 
         ContainerSpec spec = captureRealContainerSpec();
         assertEquals(256L * 1024 * 1024, spec.memoryBytes());
+        assertNull(spec.nanoCpus());
         assertEquals(256L * 1024 * 1024, spec.linuxOptions().memorySwapBytes(),
                 "memory plus swap equal to the memory limit: no swap");
     }
@@ -408,6 +427,59 @@ class ContainerLauncherTest {
         assertEquals(128L * 1024 * 1024, spec.memoryBytes());
         assertEquals(128L * 1024 * 1024, spec.linuxOptions().memorySwapBytes(),
                 "memory plus swap equal to the memory limit: no swap");
+    }
+
+    @ParameterizedTest
+    @CsvSource({", 72357263", "1536, 868287167", "1769, 1000000000", "10240, 5788581119"})
+    void launchScalesCpuQuotaWithFunctionMemory(Integer memorySize, long expectedNanoCpus) {
+        EmulatorConfig.LambdaServiceConfig lambda = config.services().lambda();
+        when(lambda.scaleCpuWithMemory()).thenReturn(true);
+        LambdaFunction fn = new LambdaFunction();
+        fn.setFunctionName("cpu-fn");
+        fn.setHotReloadHostPath("/home/ci/code");
+        fn.setRuntime("nodejs20.x");
+        fn.setHandler("index.handler");
+        if (memorySize != null) {
+            fn.setMemorySize(memorySize);
+        }
+
+        launcher.launch(fn);
+
+        assertEquals(expectedNanoCpus, captureRealContainerSpec().nanoCpus());
+    }
+
+    @Test
+    void launchSkipsCpuQuotaForLegacyMemoryBelowTheSupportedRange() {
+        EmulatorConfig.LambdaServiceConfig lambda = config.services().lambda();
+        when(lambda.scaleCpuWithMemory()).thenReturn(true);
+        LambdaFunction fn = new LambdaFunction();
+        fn.setFunctionName("legacy-memory");
+        fn.setHotReloadHostPath("/home/ci/code");
+        fn.setRuntime("nodejs20.x");
+        fn.setHandler("index.handler");
+        fn.setMemorySize(16);
+
+        launcher.launch(fn);
+
+        ContainerSpec spec = captureRealContainerSpec();
+        assertNull(spec.nanoCpus());
+        assertEquals(16L * 1024 * 1024, spec.memoryBytes());
+    }
+
+    @Test
+    void launchSkipsCpuQuotaWhenDockerCannotSupplyIt() {
+        EmulatorConfig.LambdaServiceConfig lambda = config.services().lambda();
+        when(lambda.scaleCpuWithMemory()).thenReturn(true);
+        when(lifecycleManager.cpuQuotaUnavailable()).thenReturn(true);
+        LambdaFunction fn = new LambdaFunction();
+        fn.setFunctionName("no-cpu-quota");
+        fn.setHotReloadHostPath("/home/ci/code");
+        fn.setRuntime("nodejs20.x");
+        fn.setHandler("index.handler");
+
+        launcher.launch(fn);
+
+        assertNull(captureRealContainerSpec().nanoCpus());
     }
 
     @Test
@@ -505,14 +577,19 @@ class ContainerLauncherTest {
 
     private ContainerLauncher newLauncher(ImageResolver selectedResolver,
                                           CurrentContainerNetworkResolver networkResolver) {
+        return newLauncher(selectedResolver, networkResolver,
+                new ContainerReachableEndpoint(config, dockerHostResolver, embeddedDnsServer, null, 4566));
+    }
+
+    private ContainerLauncher newLauncher(ImageResolver selectedResolver,
+                                          CurrentContainerNetworkResolver networkResolver,
+                                          ContainerReachableEndpoint endpoint) {
         ContainerBuilder builder = new ContainerBuilder(config, dockerHostResolver, embeddedDnsServer,
                 networkResolver, new ContainerEngineDetector(dockerClient));
-        ContainerReachableEndpoint endpoint =
-                new ContainerReachableEndpoint(config, dockerHostResolver, embeddedDnsServer, null, 4566);
-        return new ContainerLauncher(builder, lifecycleManager, logStreamer, selectedResolver,
-                runtimeApiServerFactory, dockerHostResolver, config, ecrRegistryManager,
+        return new ContainerLauncher(builder, lifecycleManager, streamingDockerClient, dockerHttp, logStreamer, selectedResolver,
+                runtimeApiServerFactory, dockerHostResolver, config, regionResolver, ecrRegistryManager,
                 layerService, new LaunchedContainerAwsEnv(endpoint),
-                executionRoleCredentials, ec2Service);
+                executionRoleCredentials, ec2Service, mock(DockerExitEvents.class));
     }
 
     @ParameterizedTest
@@ -693,6 +770,71 @@ class ContainerLauncherTest {
         assertEquals(javaTrustStore, captureRealContainerSpec().javaTrustStore());
     }
 
+    @ParameterizedTest
+    @CsvSource({"python3.12, true", "nodejs22.x, true", "java21, true", "ruby3.3, true", "dotnet8, true",
+            "provided.al2023, false", "provided.al2, false"})
+    void launchFunction_namesFlociOverHttpsUnderTlsForAManagedRuntime(String runtime, boolean https)
+            throws Exception {
+        TlsCertificateManager certificates = enableTlsServing();
+
+        newLauncher(imageResolver, null, new ContainerReachableEndpoint(config, dockerHostResolver,
+                embeddedDnsServer, certificates, 4566)).launch(presigningFunction(runtime));
+
+        ContainerSpec spec = captureRealContainerSpec();
+        assertTrue(spec.env().contains("AWS_ENDPOINT_URL=http://127.0.0.1:4566"));
+        assertEquals(https ? "https://127.0.0.1:4566" : null, spec.httpsFlociEndpoint());
+    }
+
+    @Test
+    void launchFunction_keepsAContainerImageOnFlociOverHttpUnderTls() {
+        TlsCertificateManager certificates = enableTlsServing();
+
+        newLauncher(imageResolver, null, new ContainerReachableEndpoint(config, dockerHostResolver,
+                embeddedDnsServer, certificates, 4566)).launch(imageFunction());
+
+        assertNull(captureRealContainerSpec().httpsFlociEndpoint());
+    }
+
+    @Test
+    void launchFunction_keepsFlociOverHttpWhenTheCertificateDoesNotNameItsHost() throws Exception {
+        TlsCertificateManager certificates = enableTlsServing();
+        when(certificates.serves("127.0.0.1")).thenReturn(false);
+
+        newLauncher(imageResolver, null, new ContainerReachableEndpoint(config, dockerHostResolver,
+                embeddedDnsServer, certificates, 4566)).launch(presigningFunction("python3.12"));
+
+        assertNull(captureRealContainerSpec().httpsFlociEndpoint());
+    }
+
+    @Test
+    void launchFunction_keepsFlociOverHttpWithTlsOff() throws Exception {
+        launcher.launch(presigningFunction("python3.12"));
+
+        assertNull(captureRealContainerSpec().httpsFlociEndpoint());
+    }
+
+    // A zip function on runtime, with an empty code directory: one whose SDK presigns URLs naming Floci.
+    private LambdaFunction presigningFunction(String runtime) throws IOException {
+        Path codePath = Files.createDirectory(tempDir.resolve("code"));
+        LambdaFunction fn = new LambdaFunction();
+        fn.setFunctionName("presigning-fn");
+        fn.setRuntime(runtime);
+        fn.setHandler("index.handler");
+        fn.setCodeLocalPath(codePath.toString());
+        return fn;
+    }
+
+    // TLS on, Floci on port 4566, under a certificate that names every host.
+    private TlsCertificateManager enableTlsServing() {
+        EmulatorConfig.TlsConfig tls = mock(EmulatorConfig.TlsConfig.class);
+        lenient().when(tls.enabled()).thenReturn(true);
+        lenient().when(config.tls()).thenReturn(tls);
+        lenient().when(config.port()).thenReturn(4566);
+        TlsCertificateManager certificates = mock(TlsCertificateManager.class);
+        lenient().when(certificates.serves(anyString())).thenReturn(true);
+        return certificates;
+    }
+
     @Test
     void launchFunction_hasTheJvmsOfAContainerImageTrustFlocisCa() {
         launcher.launch(imageFunction());
@@ -818,6 +960,7 @@ class ContainerLauncherTest {
         when(config.services().lambda().dockerFlags()).thenReturn(Optional.of(
                 "--env NODE_EXTRA_CA_CERTS=/opt/certs/root.pem "
                         + "--volume /tmp/certs:/opt/certs:ro --add-host api.local:host-gateway "
+                        + "--tmpfs /tmp:rw,exec,size=512m --tmpfs /scratch --storage-opt size=1g "
                         + "--dns 1.1.1.1 --label purpose=debug --network lambda-net "
                         + "--user 1000:1000 --privileged --publish 127.0.0.1:5050:5050"));
         Path codePath = Files.createDirectory(tempDir.resolve("flags-code"));
@@ -832,6 +975,8 @@ class ContainerLauncherTest {
 
         ContainerSpec spec = captureRealContainerSpec();
         assertTrue(spec.env().contains("NODE_EXTRA_CA_CERTS=/opt/certs/root.pem"));
+        assertEquals(Map.of("/tmp", "rw,exec,size=512m", "/scratch", ""), spec.linuxOptions().tmpfs());
+        assertEquals(Map.of("size", "1g"), spec.linuxOptions().storageOpts());
         assertEquals("lambda-net", spec.networkMode());
         assertEquals("1000:1000", spec.user());
         assertTrue(spec.privileged());
@@ -862,6 +1007,16 @@ class ContainerLauncherTest {
         ContainerSpec spec = captureRealContainerSpec();
         assertEquals("172.18.0.4", spec.dnsServers().getFirst());
         assertTrue(spec.env().contains("AWS_ENDPOINT_URL=http://localhost.floci.io:4566"));
+    }
+
+    @Test
+    void launchFunction_rejectsBlankTmpfsTarget() {
+        when(config.services().lambda().dockerFlags()).thenReturn(Optional.of("--tmpfs :size=512m"));
+
+        IllegalArgumentException exception = assertThrows(IllegalArgumentException.class,
+                () -> launcher.launch(imageFunction()));
+
+        assertTrue(exception.getMessage().contains("tmpfs target"));
     }
 
     @Test
@@ -993,17 +1148,37 @@ class ContainerLauncherTest {
         lenient().when(dockerClient.inspectContainerCmd("container-123")).thenReturn(inspect);
     }
 
-    private void directoryMode(String path, int mode) throws IOException {
-        ByteArrayOutputStream bos = new ByteArrayOutputStream();
-        try (TarArchiveOutputStream tar = new TarArchiveOutputStream(bos)) {
-            TarArchiveEntry dir = new TarArchiveEntry(path.substring(path.lastIndexOf('/') + 1) + "/");
-            dir.setMode(040000 | mode);
-            tar.putArchiveEntry(dir);
-            tar.closeArchiveEntry();
-        }
-        CopyArchiveFromContainerCmd copy = mock(CopyArchiveFromContainerCmd.class);
-        lenient().when(copy.exec()).thenReturn(new ByteArrayInputStream(bos.toByteArray()));
-        lenient().when(dockerClient.copyArchiveFromContainerCmd("container-123", path)).thenReturn(copy);
+    private void directoryMode(String path, int mode) {
+        lenient().when(dockerHttp.execute(argThat(request -> request != null
+                        && ("/containers/container-123/archive?path="
+                                + UrlEscapers.urlFormParameterEscaper().escape(path)).equals(request.path()))))
+                .thenReturn(statResponse(1 << 31 | mode));
+    }
+
+    /** The stat answer Docker's {@code HEAD /containers/{id}/archive} sends in its header. */
+    private static DockerHttpClient.Response statResponse(int goMode) {
+        String stat = Base64.getEncoder().encodeToString(
+                ("{\"mode\":" + goMode + ",\"linkTarget\":\"\"}").getBytes(StandardCharsets.UTF_8));
+        return new DockerHttpClient.Response() {
+            @Override
+            public int getStatusCode() {
+                return 200;
+            }
+
+            @Override
+            public Map<String, List<String>> getHeaders() {
+                return Map.of("X-Docker-Container-Path-Stat", List.of(stat));
+            }
+
+            @Override
+            public InputStream getBody() {
+                return InputStream.nullInputStream();
+            }
+
+            @Override
+            public void close() {
+            }
+        };
     }
 
     private static LambdaFunction imageFunction() {
@@ -1264,7 +1439,8 @@ class ContainerLauncherTest {
     @Test
     void launchFunction_injectsConfiguredDefaultRegionWhenArnMissing() throws Exception {
         Path codePath = Files.createDirectory(tempDir.resolve("region-default"));
-        when(config.defaultRegion()).thenReturn("eu-central-1");
+        regionResolver = new RegionResolver("eu-central-1", "000000000000");
+        launcher = newLauncher(imageResolver);
 
         LambdaFunction fn = new LambdaFunction();
         fn.setFunctionName("region-default-fn");
@@ -1556,45 +1732,45 @@ class ContainerLauncherTest {
     @Test
     void vpcFunctionJoinsItsVpcNetworkBeforeStartAndReturnsTheAddressAfterRemoval() throws Exception {
         LambdaFunction fn = vpcFunction("vpc-join-fn");
-        when(ec2Service.allocateVpcPrivateIp("us-east-1", "subnet-a")).thenReturn(Optional.of("172.31.0.20"));
-        when(ec2Service.attachContainerToVpc("us-east-1", "vpc-1", "subnet-a", "container-123", "172.31.0.20"))
+        when(ec2Service.allocateVpcPrivateIp("000000000000", "us-east-1", "subnet-a")).thenReturn(Optional.of("172.31.0.20"));
+        when(ec2Service.attachContainerToVpc("000000000000", "us-east-1", "vpc-1", "subnet-a", "container-123", "172.31.0.20"))
                 .thenReturn(Optional.of("floci-vpc-1"));
 
         ContainerHandle handle = launcher.launch(fn);
-        verify(ec2Service, never()).releaseVpcPrivateIp(any(), any(), any());
+        verify(ec2Service, never()).releaseVpcPrivateIp(any(), any(), any(), any());
         launcher.stop(handle);
 
         InOrder order = inOrder(ec2Service, lifecycleManager);
-        order.verify(ec2Service).allocateVpcPrivateIp("us-east-1", "subnet-a");
-        order.verify(ec2Service).attachContainerToVpc("us-east-1", "vpc-1", "subnet-a", "container-123",
+        order.verify(ec2Service).allocateVpcPrivateIp("000000000000", "us-east-1", "subnet-a");
+        order.verify(ec2Service).attachContainerToVpc("000000000000", "us-east-1", "vpc-1", "subnet-a", "container-123",
                 "172.31.0.20");
         order.verify(lifecycleManager).startCreated(eq("container-123"), any());
         order.verify(lifecycleManager).stopAndRemoveStrict("container-123", null, 1);
-        order.verify(ec2Service).releaseVpcPrivateIp("us-east-1", "subnet-a", "172.31.0.20");
+        order.verify(ec2Service).releaseVpcPrivateIp("000000000000", "us-east-1", "subnet-a", "172.31.0.20");
     }
 
     @Test
     void vpcFunctionKeepsItsAddressUntilARetriedRemovalSucceeds() throws Exception {
         LambdaFunction fn = vpcFunction("vpc-retry-fn");
-        when(ec2Service.allocateVpcPrivateIp("us-east-1", "subnet-a")).thenReturn(Optional.of("172.31.0.23"));
-        when(ec2Service.attachContainerToVpc("us-east-1", "vpc-1", "subnet-a", "container-123", "172.31.0.23"))
+        when(ec2Service.allocateVpcPrivateIp("000000000000", "us-east-1", "subnet-a")).thenReturn(Optional.of("172.31.0.23"));
+        when(ec2Service.attachContainerToVpc("000000000000", "us-east-1", "vpc-1", "subnet-a", "container-123", "172.31.0.23"))
                 .thenReturn(Optional.of("floci-vpc-1"));
         ContainerHandle handle = launcher.launch(fn);
         doThrow(new RuntimeException("removal failed")).doNothing()
                 .when(lifecycleManager).stopAndRemoveStrict("container-123", null, 1);
 
         assertThrows(RuntimeException.class, () -> launcher.stop(handle));
-        verify(ec2Service, never()).releaseVpcPrivateIp(any(), any(), any());
+        verify(ec2Service, never()).releaseVpcPrivateIp(any(), any(), any(), any());
 
         launcher.stop(handle);
-        verify(ec2Service).releaseVpcPrivateIp("us-east-1", "subnet-a", "172.31.0.23");
+        verify(ec2Service).releaseVpcPrivateIp("000000000000", "us-east-1", "subnet-a", "172.31.0.23");
     }
 
     @Test
     void vpcFunctionReturnsTheAddressOnceAFailedLaunchRemovesItsContainer() throws Exception {
         LambdaFunction fn = vpcFunction("vpc-launch-failure-fn");
-        when(ec2Service.allocateVpcPrivateIp("us-east-1", "subnet-a")).thenReturn(Optional.of("172.31.0.21"));
-        when(ec2Service.attachContainerToVpc("us-east-1", "vpc-1", "subnet-a", "container-123", "172.31.0.21"))
+        when(ec2Service.allocateVpcPrivateIp("000000000000", "us-east-1", "subnet-a")).thenReturn(Optional.of("172.31.0.21"));
+        when(ec2Service.attachContainerToVpc("000000000000", "us-east-1", "vpc-1", "subnet-a", "container-123", "172.31.0.21"))
                 .thenReturn(Optional.of("floci-vpc-1"));
         doThrow(new RuntimeException("start failed")).when(lifecycleManager).startCreated(eq("container-123"), any());
 
@@ -1602,14 +1778,14 @@ class ContainerLauncherTest {
 
         InOrder order = inOrder(lifecycleManager, ec2Service);
         order.verify(lifecycleManager).stopAndRemoveStrict("container-123", null);
-        order.verify(ec2Service).releaseVpcPrivateIp("us-east-1", "subnet-a", "172.31.0.21");
+        order.verify(ec2Service).releaseVpcPrivateIp("000000000000", "us-east-1", "subnet-a", "172.31.0.21");
     }
 
     @Test
     void vpcFunctionKeepsTheAddressWhenAFailedLaunchCannotRemoveItsContainer() throws Exception {
         LambdaFunction fn = vpcFunction("vpc-launch-removal-failure-fn");
-        when(ec2Service.allocateVpcPrivateIp("us-east-1", "subnet-a")).thenReturn(Optional.of("172.31.0.24"));
-        when(ec2Service.attachContainerToVpc("us-east-1", "vpc-1", "subnet-a", "container-123", "172.31.0.24"))
+        when(ec2Service.allocateVpcPrivateIp("000000000000", "us-east-1", "subnet-a")).thenReturn(Optional.of("172.31.0.24"));
+        when(ec2Service.attachContainerToVpc("000000000000", "us-east-1", "vpc-1", "subnet-a", "container-123", "172.31.0.24"))
                 .thenReturn(Optional.of("floci-vpc-1"));
         doThrow(new RuntimeException("start failed")).when(lifecycleManager).startCreated(eq("container-123"), any());
         doThrow(new IllegalStateException("removal failed"))
@@ -1617,52 +1793,41 @@ class ContainerLauncherTest {
 
         assertThrows(RuntimeException.class, () -> launcher.launch(fn));
 
-        verify(ec2Service, never()).releaseVpcPrivateIp(any(), any(), any());
+        verify(ec2Service, never()).releaseVpcPrivateIp(any(), any(), any(), any());
     }
 
     @Test
     void vpcFunctionReturnsTheAddressAtOnceWhenItCannotJoinTheNetwork() throws Exception {
         LambdaFunction fn = vpcFunction("vpc-attach-failure-fn");
-        when(ec2Service.allocateVpcPrivateIp("us-east-1", "subnet-a")).thenReturn(Optional.of("172.31.0.22"));
-        when(ec2Service.attachContainerToVpc("us-east-1", "vpc-1", "subnet-a", "container-123", "172.31.0.22"))
+        when(ec2Service.allocateVpcPrivateIp("000000000000", "us-east-1", "subnet-a")).thenReturn(Optional.of("172.31.0.22"));
+        when(ec2Service.attachContainerToVpc("000000000000", "us-east-1", "vpc-1", "subnet-a", "container-123", "172.31.0.22"))
                 .thenReturn(Optional.empty());
 
         ContainerHandle handle = launcher.launch(fn);
         launcher.stop(handle);
 
         InOrder order = inOrder(ec2Service, lifecycleManager);
-        order.verify(ec2Service).releaseVpcPrivateIp("us-east-1", "subnet-a", "172.31.0.22");
+        order.verify(ec2Service).releaseVpcPrivateIp("000000000000", "us-east-1", "subnet-a", "172.31.0.22");
         order.verify(lifecycleManager).startCreated(eq("container-123"), any());
-        verify(ec2Service, times(1)).releaseVpcPrivateIp(any(), any(), any());
+        verify(ec2Service, times(1)).releaseVpcPrivateIp(any(), any(), any(), any());
     }
 
     @Test
     void vpcFunctionLeasesItsAddressInTheFunctionsAccountOutsideARequest() throws Exception {
-        // A provisioned or cross-account launch has no caller scope of the function's owner, and
-        // the allocator reads the owner's endpoint interfaces from the ambient account.
+        // A provisioned or cross-account launch has no caller scope of the function's owner, so the
+        // owner's account is named on every call: its VPC network is the account's own.
         LambdaFunction fn = vpcFunction("vpc-account-fn");
         fn.setFunctionArn("arn:aws:lambda:eu-west-1:222233334444:function:vpc-account-fn");
-        AtomicBoolean inOwnerScope = new AtomicBoolean();
-        when(ec2Service.allocateVpcPrivateIp("eu-west-1", "subnet-a"))
-                .thenAnswer(invocation -> inOwnerScope.get() ? Optional.of("172.31.0.25") : Optional.empty());
-        when(ec2Service.attachContainerToVpc("eu-west-1", "vpc-1", "subnet-a", "container-123", "172.31.0.25"))
-                .thenReturn(Optional.of("floci-vpc-1"));
-        try (MockedStatic<RequestScopes> scopes =
-                     mockStatic(RequestScopes.class, withSettings().mockMaker(MockMakers.INLINE))) {
-            scopes.when(() -> RequestScopes.callAs(eq("222233334444"), eq("eu-west-1"), any(Supplier.class)))
-                    .thenAnswer(invocation -> {
-                        inOwnerScope.set(true);
-                        try {
-                            return invocation.<Supplier<?>>getArgument(2).get();
-                        } finally {
-                            inOwnerScope.set(false);
-                        }
-                    });
+        when(ec2Service.allocateVpcPrivateIp("222233334444", "eu-west-1", "subnet-a"))
+                .thenReturn(Optional.of("172.31.0.25"));
+        when(ec2Service.attachContainerToVpc("222233334444", "eu-west-1", "vpc-1", "subnet-a", "container-123",
+                "172.31.0.25")).thenReturn(Optional.of("floci-vpc-1"));
 
-            launcher.launch(fn);
-        }
+        launcher.stop(launcher.launch(fn));
 
-        verify(ec2Service).attachContainerToVpc("eu-west-1", "vpc-1", "subnet-a", "container-123", "172.31.0.25");
+        verify(ec2Service).attachContainerToVpc("222233334444", "eu-west-1", "vpc-1", "subnet-a", "container-123",
+                "172.31.0.25");
+        verify(ec2Service).releaseVpcPrivateIp("222233334444", "eu-west-1", "subnet-a", "172.31.0.25");
     }
 
     @Test
@@ -2448,7 +2613,7 @@ class ContainerLauncherTest {
                     launchCmds.add(launchCmd);
                     return launchCmd;
                 });
-        lenient().when(dockerClient.execStartCmd(argThat(id -> id != null && id.startsWith("exec-launch-"))))
+        lenient().when(streamingDockerClient.execStartCmd(launchedExecId()))
                 .thenAnswer(invocation -> {
                     ExecStartCmd start = mock(ExecStartCmd.class);
                     when(start.exec(any())).thenAnswer(startInvocation -> {
@@ -2463,11 +2628,16 @@ class ContainerLauncherTest {
         return launchCmds;
     }
 
+    /** Matches the id of an exec {@link #stubExtensionDiscoveryFromTar} created for an extension launch. */
+    private static String launchedExecId() {
+        return argThat(id -> id != null && id.startsWith("exec-launch-"));
+    }
+
     /** Overrides the default exec-start stub so the callback the launcher supplies is driven with a
      *  real STDOUT {@link Frame} carrying {@code output}, exercising the frame-to-CloudWatch path
      *  rather than only completing the callback. */
     private void stubExecStartEmittingFrame(String output) {
-        lenient().when(dockerClient.execStartCmd(argThat(id -> id != null && id.startsWith("exec-launch-"))))
+        lenient().when(streamingDockerClient.execStartCmd(launchedExecId()))
                 .thenAnswer(invocation -> {
                     ExecStartCmd start = mock(ExecStartCmd.class);
                     when(start.exec(any())).thenAnswer(startInvocation -> {
@@ -2517,6 +2687,28 @@ class ContainerLauncherTest {
         inOrder.verify(dockerClient, atLeastOnce()).execCreateCmd("container-123");
     }
 
+    // Catches: the extension exec or the exit watch running on the control-plane client, where
+    // each warm container would hold a lease for its whole lifetime and starve short Docker calls.
+    @Test
+    void launchFunction_holdsExtensionAndExitStreamsOnTheStreamingClient() throws Exception {
+        stubExtensionDiscovery("lambda-adapter");
+        WaitContainerCmd wait = mock(WaitContainerCmd.class);
+        when(streamingDockerClient.waitContainerCmd("container-123")).thenReturn(wait);
+        when(wait.exec(any())).thenAnswer(invocation -> invocation.getArgument(0));
+
+        LambdaFunction fn = new LambdaFunction();
+        fn.setFunctionName("streaming-pool-fn");
+        fn.setPackageType("Image");
+        fn.setImageUri("123456789012.dkr.ecr.us-east-1.amazonaws.com/repo:latest");
+
+        launcher.launch(fn);
+
+        verify(streamingDockerClient).execStartCmd(launchedExecId());
+        verify(streamingDockerClient).waitContainerCmd("container-123");
+        verify(dockerClient, never()).execStartCmd(anyString());
+        verify(dockerClient, never()).waitContainerCmd(anyString());
+    }
+
     /**
      * Extension stdout/stderr must reach the function's CloudWatch log group. `docker logs` — and
      * therefore ContainerLogStreamer.attach(), which uses logContainerCmd — only covers the
@@ -2534,12 +2726,14 @@ class ContainerLauncherTest {
         ContainerLauncher launcherWithRealStreamer = new ContainerLauncher(
                 new ContainerBuilder(config, dockerHostResolver, embeddedDnsServer),
                 lifecycleManager,
-                new ContainerLogStreamer(dockerClient, cloudWatchLogs),
-                imageResolver, runtimeApiServerFactory, dockerHostResolver, config,
+                streamingDockerClient,
+                dockerHttp,
+                new ContainerLogStreamer(streamingDockerClient, new CloudWatchLogsContainerLogSink(cloudWatchLogs)),
+                imageResolver, runtimeApiServerFactory, dockerHostResolver, config, regionResolver,
                 ecrRegistryManager,
                 mock(LambdaLayerService.class),
                 new LaunchedContainerAwsEnv(reachableEndpoint),
-                executionRoleCredentials, ec2Service);
+                executionRoleCredentials, ec2Service, mock(DockerExitEvents.class));
 
         stubExtensionDiscovery("otel-collector");
         // Feed a real stdout frame through whatever callback the launcher hands to execStartCmd.

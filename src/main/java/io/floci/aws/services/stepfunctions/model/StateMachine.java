@@ -1,9 +1,9 @@
 package io.floci.aws.services.stepfunctions.model;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
-import com.fasterxml.jackson.databind.JsonNode;
 import io.floci.aws.core.common.EpochSeconds;
 import io.quarkus.runtime.annotations.RegisterForReflection;
+import tools.jackson.databind.JsonNode;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -26,7 +26,7 @@ public class StateMachine {
     private JsonNode loggingConfiguration;
     private JsonNode tracingConfiguration;
     private JsonNode encryptionConfiguration;
-    private Map<String, String> tags = new HashMap<>();
+    private volatile Map<String, String> tags = new HashMap<>();
     private String creationVersionArn;
     private String creationVersionDescription;
     private int versionCounter = 0;

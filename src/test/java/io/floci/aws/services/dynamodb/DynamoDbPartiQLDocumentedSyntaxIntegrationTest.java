@@ -161,21 +161,21 @@ class DynamoDbPartiQLDocumentedSyntaxIntegrationTest {
     @Order(7)
     void appendsToListsAndChangesSetMembers() {
         putItem("sets", "\"AwardDetail\":{\"M\":{\"Grammys\":{\"L\":[{\"N\":\"2020\"},{\"N\":\"2018\"}]}}},"
-                + "\"BandMembers\":{\"SS\":[\"member1\",\"member2\"]},\"Only\":{\"SS\":[\"only\"]}");
+                + "\"BandMembers\":{\"SS\":[\"member1\",\"member2\"]},\"Lone\":{\"SS\":[\"only\"]}");
 
         update("sets", "SET AwardDetail.Grammys = list_append(AwardDetail.Grammys, [2016])");
         update("sets", "SET AwardDetail.Grammys = list_append([2010], AwardDetail.Grammys)");
         update("sets", "SET BandMembers = set_add(BandMembers, <<'newbandmember'>>)");
         update("sets", "SET BandMembers = set_delete(BandMembers, <<'member1'>>)");
         update("sets", "SET Fresh = set_add(Fresh, <<'m'>>)");
-        update("sets", "SET Only = set_delete(Only, <<'only'>>)");
+        update("sets", "SET Lone = set_delete(Lone, <<'only'>>)");
 
         getItem("sets")
             .body("Item.AwardDetail.M.Grammys.L.N", equalTo(List.of("2010", "2020", "2018", "2016")))
             .body("Item.'#n0.#n1'", nullValue())
             .body("Item.BandMembers.SS", containsInAnyOrder("member2", "newbandmember"))
             .body("Item.Fresh.SS", containsInAnyOrder("m"))
-            .body("Item.Only", nullValue());
+            .body("Item.Lone", nullValue());
     }
 
     @Test
@@ -264,6 +264,16 @@ class DynamoDbPartiQLDocumentedSyntaxIntegrationTest {
             .statusCode(400)
             .body("message", equalTo("Must have hash key in ORDER BY clause when more than one hash key condition"
                     + " specified in WHERE clause."));
+        statement(select + "WHERE (pk = 'o' AND Total = 1) OR (pk = 'p' AND Total = 2) ORDER BY sk")
+            .statusCode(400)
+            .body("message", equalTo("Must have hash key in ORDER BY clause when more than one hash key condition"
+                    + " specified in WHERE clause."));
+        statement(select + "WHERE (pk = 'o' AND Total = 1) OR Total = 2 ORDER BY sk")
+            .statusCode(400)
+            .body("message", equalTo("Must have at least one non-optional hash key condition in WHERE clause"
+                    + " when using ORDER BY clause."));
+        statement(select + "WHERE (pk = 'o' AND Total = 1) OR (pk = 'p' AND Total = 2) ORDER BY pk")
+            .statusCode(200);
     }
 
     @Test

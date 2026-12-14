@@ -1,7 +1,7 @@
 package io.floci.aws.services.dynamodb;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.core.common.SmithyValidationErrors;
 import io.floci.aws.services.dynamodb.ExpressionEvaluator.AndExpr;
 import io.floci.aws.services.dynamodb.ExpressionEvaluator.BetweenExpr;
@@ -18,6 +18,7 @@ import io.floci.aws.services.dynamodb.ExpressionEvaluator.PlaceholderOperand;
 import io.floci.aws.services.dynamodb.ExpressionEvaluator.TokenType;
 import io.floci.aws.services.dynamodb.model.AttributeDefinition;
 import io.floci.aws.services.dynamodb.model.TableDefinition;
+import tools.jackson.databind.JsonNode;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -88,20 +89,26 @@ final class DynamoDbAccessPathValidator {
                     + accessPath.indexName() + " because its projection type is not ALL");
         }
 
+        Set<String> requestedAttributes = requestedAttributes(
+                projectionExpression, attributesToGet, expressionAttributeNames);
+        Set<String> projectedAttributes = accessPath.projectedAttributeNames(table);
+        requestedAttributes.removeAll(projectedAttributes);
+        if (!requestedAttributes.isEmpty()) {
+            throw unprojectedGsiAttributes(accessPath.indexName(), requestedAttributes);
+        }
+    }
+
+    static Set<String> requestedAttributes(String projectionExpression, JsonNode attributesToGet,
+                                           JsonNode expressionAttributeNames) {
         Set<String> requestedAttributes = new LinkedHashSet<>();
         if (ProjectionEvaluator.hasProjection(projectionExpression)) {
             requestedAttributes.addAll(ProjectionEvaluator.topLevelAttributes(
                     projectionExpression, expressionAttributeNames));
         }
         if (attributesToGet != null) {
-            attributesToGet.forEach(attribute -> requestedAttributes.add(attribute.asText()));
+            attributesToGet.forEach(attribute -> requestedAttributes.add(JsonNodes.asText(attribute)));
         }
-
-        Set<String> projectedAttributes = accessPath.projectedAttributeNames(table);
-        requestedAttributes.removeAll(projectedAttributes);
-        if (!requestedAttributes.isEmpty()) {
-            throw unprojectedGsiAttributes(accessPath.indexName(), requestedAttributes);
-        }
+        return requestedAttributes;
     }
 
     // Query refuses a filter on attributes the index does not project, for GSIs and LSIs alike.
@@ -117,7 +124,7 @@ final class DynamoDbAccessPathValidator {
                     expressionAttributeNames, filterAttributes);
         }
         if (legacyFilter != null) {
-            legacyFilter.fieldNames().forEachRemaining(filterAttributes::add);
+            legacyFilter.propertyNames().iterator().forEachRemaining(filterAttributes::add);
         }
         filterAttributes.removeAll(accessPath.projectedAttributeNames(table));
         if (!filterAttributes.isEmpty()) {
@@ -129,6 +136,11 @@ final class DynamoDbAccessPathValidator {
         return validationException("One or more parameter values were invalid: Secondary index "
                 + indexName + " does not project one or more filter attributes: ["
                 + String.join(", ", attributes) + "]");
+    }
+
+    static AwsException keyAttributeInFilter(String keyAttribute) {
+        return validationException("Filter Expression can only contain non-primary key attributes: "
+                + "Primary key attribute: " + keyAttribute);
     }
 
     static AwsException unprojectedGsiAttributes(String indexName, Collection<String> attributes) {
@@ -162,6 +174,32 @@ final class DynamoDbAccessPathValidator {
                         + "KeyConditionExpressions must only contain one condition per key");
             }
         }
+    }
+
+    /**
+     * @return the value a validated sort-key condition holds as its last key in read order, as in
+     *         {@code sk = :v}, {@code sk <= :v} read forward or {@code sk BETWEEN :a AND :b}, or
+     *         {@code null} when the condition has no such bound
+     */
+    static JsonNode keyConditionInclusiveEnd(String expression, JsonNode names, JsonNode values,
+                                             String sortKey, boolean forward) {
+        TokenType closingBound = forward ? TokenType.LE : TokenType.GE;
+        for (Expr rawCondition : keyConditions(expression)) {
+            Expr condition = normalizeOperandOrder(rawCondition);
+            if (!sortKey.equals(conditionAttribute(condition, names))) {
+                continue;
+            }
+            Operand bound = switch (condition) {
+                case CompareExpr compare when compare.op() == TokenType.EQ || compare.op() == closingBound ->
+                        compare.right();
+                case BetweenExpr between -> forward ? between.high() : between.low();
+                default -> null;
+            };
+            return bound instanceof PlaceholderOperand placeholder && values != null
+                    ? values.get(placeholder.name())
+                    : null;
+        }
+        return null;
     }
 
     private static List<Expr> keyConditions(String expression) {
@@ -356,9 +394,9 @@ final class DynamoDbAccessPathValidator {
         Set<String> partitionKeySet = Set.copyOf(partitionKeys);
         List<String> sortKeys = accessPath.sortKeyNames();
         Map<String, Boolean> sortKeyEqualities = new HashMap<>();
-        keyConditions.fields().forEachRemaining(entry -> {
+        keyConditions.properties().iterator().forEachRemaining(entry -> {
             String attribute = entry.getKey();
-            String operator = entry.getValue().path("ComparisonOperator").asText();
+            String operator = JsonNodes.asText(entry.getValue().path("ComparisonOperator"));
             int values = entry.getValue().path("AttributeValueList").size();
             if (partitionKeySet.contains(attribute)) {
                 if (!"EQ".equals(operator) || values != 1) {
@@ -398,14 +436,14 @@ final class DynamoDbAccessPathValidator {
             return false;
         }
         JsonNode payload = value.get(expectedType);
-        if (payload == null || !payload.isTextual() || payload.textValue().isEmpty()) {
+        if (payload == null || !payload.isString() || payload.stringValue(null).isEmpty()) {
             return false;
         }
         if ("N".equals(expectedType)) {
-            DynamoDbNumberUtils.validateAndNormalize(payload.textValue());
+            DynamoDbNumberUtils.validateAndNormalize(payload.stringValue(null));
         }
         if ("B".equals(expectedType)) {
-            return payload.textValue().matches(
+            return payload.stringValue(null).matches(
                     "(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?");
         }
         return true;
@@ -422,8 +460,7 @@ final class DynamoDbAccessPathValidator {
         collectAttributes(root, names, referenced);
         for (String keyAttribute : accessPath.keyAttributeNames()) {
             if (referenced.contains(keyAttribute)) {
-                throw validationException("Filter Expression can only contain non-primary key attributes: "
-                        + "Primary key attribute: " + keyAttribute);
+                throw keyAttributeInFilter(keyAttribute);
             }
         }
     }
@@ -480,7 +517,7 @@ final class DynamoDbAccessPathValidator {
         }
         String segment = path.segments().getFirst();
         if (segment.startsWith("#") && names != null && names.has(segment)) {
-            return names.get(segment).asText();
+            return JsonNodes.asText(names.get(segment));
         }
         return segment;
     }
@@ -512,7 +549,7 @@ final class DynamoDbAccessPathValidator {
             if (value == null) {
                 continue;
             }
-            String expectedType = startKeyAttributeType(table, attribute);
+            String expectedType = table.attributeType(attribute);
             if (isEmptyKeyValue(value, expectedType)) {
                 throw DynamoDbKeyValueErrors.emptyKeyValue(expectedType, attribute);
             }
@@ -521,7 +558,7 @@ final class DynamoDbAccessPathValidator {
             }
         }
         Set<String> actual = new HashSet<>();
-        exclusiveStartKey.fieldNames().forEachRemaining(actual::add);
+        exclusiveStartKey.propertyNames().iterator().forEachRemaining(actual::add);
         if (!actual.equals(expected)) {
             throw invalidStartingKey();
         }
@@ -544,16 +581,16 @@ final class DynamoDbAccessPathValidator {
             Set<String> attributes = startKeyAttributeNames(table, index);
             for (String attribute : attributes) {
                 JsonNode value = exclusiveStartKey.get(attribute);
-                String expectedType = startKeyAttributeType(table, attribute);
+                String expectedType = table.attributeType(attribute);
                 if (value != null && value.isObject() && !value.isEmpty()
                         && expectedType != null && !value.has(expectedType)) {
                     throw DynamoDbKeyValueErrors.indexKeyTypeMismatch(attribute, expectedType,
-                            value.fieldNames().next(), index.indexName());
+                            value.propertyNames().iterator().next(), index.indexName());
                 }
             }
             for (String attribute : attributes) {
                 JsonNode value = exclusiveStartKey.get(attribute);
-                String expectedType = startKeyAttributeType(table, attribute);
+                String expectedType = table.attributeType(attribute);
                 if (value != null && isEmptyKeyValue(value, expectedType)) {
                     throw DynamoDbKeyValueErrors.emptyIndexKeyValue(expectedType, index.indexName(), attribute);
                 }
@@ -585,21 +622,10 @@ final class DynamoDbAccessPathValidator {
         return names.stream().sorted().toList();
     }
 
-    private static String startKeyAttributeType(TableDefinition table, String attribute) {
-        if (table.getAttributeDefinitions() == null) {
-            return null;
-        }
-        return table.getAttributeDefinitions().stream()
-                .filter(definition -> attribute.equals(definition.getAttributeName()))
-                .map(AttributeDefinition::getAttributeType)
-                .findFirst()
-                .orElse(null);
-    }
-
     private static boolean isEmptyKeyValue(JsonNode value, String expectedType) {
         return ("S".equals(expectedType) || "B".equals(expectedType))
                 && value.isObject() && value.size() == 1
-                && value.path(expectedType).isTextual() && value.get(expectedType).textValue().isEmpty();
+                && value.path(expectedType).isString() && value.get(expectedType).stringValue(null).isEmpty();
     }
 
     private static boolean hasInvalidScalarValue(JsonNode value, String expectedType) {
@@ -607,14 +633,14 @@ final class DynamoDbAccessPathValidator {
             return true;
         }
         JsonNode payload = value.get(expectedType);
-        if (payload == null || !payload.isTextual() || payload.textValue().isEmpty()) {
+        if (payload == null || !payload.isString() || payload.stringValue(null).isEmpty()) {
             return true;
         }
         if ("N".equals(expectedType)) {
-            DynamoDbNumberUtils.validateAndNormalize(payload.textValue());
+            DynamoDbNumberUtils.validateAndNormalize(payload.stringValue(null));
         }
         if ("B".equals(expectedType)) {
-            return !payload.textValue().matches(
+            return !payload.stringValue(null).matches(
                     "(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?");
         }
         return false;

@@ -1,6 +1,7 @@
 package io.floci.aws.services.cognito;
 
 import io.floci.aws.core.common.Base64Url;
+import io.floci.aws.core.common.MediaTypes;
 import io.floci.aws.services.cognito.model.UserPool;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.GET;
@@ -10,9 +11,7 @@ import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 
-import java.math.BigInteger;
 import java.security.interfaces.RSAPublicKey;
-import java.util.Arrays;
 
 /**
  * Exposes Cognito well-known endpoints.
@@ -28,7 +27,7 @@ import java.util.Arrays;
  * needing a wider request filter.
  */
 @Path("/")
-@Produces(MediaType.APPLICATION_JSON)
+@Produces(MediaTypes.APPLICATION_JSON_UTF8)
 public class CognitoWellKnownController {
 
     private static final String POOL_ID_PATTERN = "[^/_]+_[^/]+";
@@ -46,8 +45,8 @@ public class CognitoWellKnownController {
         UserPool pool = cognitoService.describeUserPool(poolId);
         String kid = cognitoService.getSigningKeyId(pool);
         RSAPublicKey publicKey = cognitoService.getSigningPublicKey(pool);
-        String modulus = base64UrlEncodeUnsigned(publicKey.getModulus());
-        String exponent = base64UrlEncodeUnsigned(publicKey.getPublicExponent());
+        String modulus = Base64Url.encodeUnsigned(publicKey.getModulus());
+        String exponent = Base64Url.encodeUnsigned(publicKey.getPublicExponent());
 
         String body = """
                 {"keys":[{"kty":"RSA","kid":"%s","alg":"RS256","n":"%s","e":"%s","use":"sig"}]}
@@ -69,13 +68,5 @@ public class CognitoWellKnownController {
                 {"issuer":"%s","jwks_uri":"%s","authorization_endpoint":"%s","token_endpoint":"%s","userinfo_endpoint":"%s","subject_types_supported":["public"],"response_types_supported":["code"],"grant_types_supported":["client_credentials","authorization_code"],"token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"],"id_token_signing_alg_values_supported":["RS256"],"code_challenge_methods_supported":["S256"]}
                 """.formatted(issuer, jwksUri, authorizationEndpoint, tokenEndpoint, userInfoEndpoint).strip();
         return Response.ok(body).build();
-    }
-
-    private String base64UrlEncodeUnsigned(BigInteger value) {
-        byte[] bytes = value.toByteArray();
-        if (bytes.length > 1 && bytes[0] == 0) {
-            bytes = Arrays.copyOfRange(bytes, 1, bytes.length);
-        }
-        return Base64Url.encode(bytes);
     }
 }

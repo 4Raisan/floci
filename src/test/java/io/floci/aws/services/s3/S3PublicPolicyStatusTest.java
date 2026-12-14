@@ -1,7 +1,10 @@
 package io.floci.aws.services.s3;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.aws.core.common.JacksonConfig;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.ObjectMapper;
+
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -13,7 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class S3PublicPolicyStatusTest {
 
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final ObjectMapper objectMapper = JacksonConfig.jsonMapper();
 
     @Test
     void wildcardPrincipalAllowIsPublic() {
@@ -78,6 +81,35 @@ class S3PublicPolicyStatusTest {
     }
 
     @Test
+    void principalArnResourceWildcardWithFixedAccountIsNotPublic() {
+        for (String condition : List.of(
+                "\"ArnLike\":{\"aws:PrincipalArn\":\"arn:aws:iam::111122223333:role/app-*\"}",
+                "\"StringLike\":{\"aws:PrincipalArn\":\"arn:aws:iam::111122223333:role/app-*\"}")) {
+            assertFalse(isPublic("""
+                    {"Statement":[{"Principal":{"AWS":"*"},"Resource":"arn:aws:s3:::b/*",
+                    "Action":"s3:GetObject","Effect":"Allow","Condition":{%s}}]}
+                    """.formatted(condition)), condition);
+        }
+    }
+
+    @Test
+    void principalOrSourceArnWithWildcardAccountOrUnfixedSourceArnIsPublic() {
+        for (String condition : List.of(
+                "\"ArnLike\":{\"aws:PrincipalArn\":\"arn:aws:iam::*:role/app-*\"}",
+                "\"ArnLike\":{\"aws:PrincipalArn\":\"arn:aws:iam::11112222333?:role/app\"}",
+                "\"ArnLike\":{\"aws:PrincipalArn\":\"arn:aws:iam:::role/app-*\"}",
+                "\"ArnLike\":{\"aws:PrincipalArn\":\"*\"}",
+                "\"ArnLike\":{\"aws:PrincipalArn\":\"arn:aws:iam::111122223333:role/${aws:username}\"}",
+                "\"ArnLike\":{\"aws:SourceArn\":\"arn:aws:s3:::*\"}",
+                "\"ArnLike\":{\"aws:SourceArn\":\"arn:aws:lambda:us-east-1:111122223333:function:app-*\"}")) {
+            assertTrue(isPublic("""
+                    {"Statement":[{"Principal":{"AWS":"*"},"Resource":"arn:aws:s3:::b/*",
+                    "Action":"s3:GetObject","Effect":"Allow","Condition":{%s}}]}
+                    """.formatted(condition)), condition);
+        }
+    }
+
+    @Test
     void wildcardPrincipalPinnedToAFixedSourceAccountIsNotPublic() {
         assertFalse(isPublic("""
                 {"Statement":[{"Principal":"*","Resource":"*","Action":"s3:GetObject","Effect":"Allow",
@@ -86,25 +118,33 @@ class S3PublicPolicyStatusTest {
     }
 
     @Test
-    void forAnyValueWithFixedPrincipalOrgPathIsNotPublic() {
+    void forAnyValueWithAFixedPrincipalOrgIdIsNotPublic() {
         assertFalse(isPublic("""
                 {"Statement":[{"Principal":"*","Resource":"*","Action":"s3:GetObject","Effect":"Allow",
-                "Condition":{"ForAnyValue:StringLike":{"aws:PrincipalOrgPaths":
-                ["o-a1b2c3d4e5/r-ab12/ou-ab12-11111111/"]}}}]}
+                "Condition":{"ForAnyValue:StringLike":{"aws:PrincipalOrgID":["o-a1b2c3d4e5"]}}}]}
                 """));
     }
 
     @Test
-    void forAllValuesOrWildcardOrgPathDoesNotNarrowPublicAccess() {
+    void forAllValuesOrAWildcardOrgIdDoesNotNarrowPublicAccess() {
         for (String operator : new String[] {"ForAllValues:StringLike", "ForAnyValue:StringLike"}) {
-            String path = operator.startsWith("ForAllValues")
-                    ? "o-a1b2c3d4e5/r-ab12/ou-ab12-11111111/"
-                    : "o-a1b2c3d4e5/r-ab12/ou-ab12-11111111/*";
+            String organization = operator.startsWith("ForAllValues") ? "o-a1b2c3d4e5" : "o-*";
             assertTrue(isPublic("""
                     {"Statement":[{"Principal":"*","Resource":"*","Action":"s3:GetObject","Effect":"Allow",
-                    "Condition":{"%s":{"aws:PrincipalOrgPaths":["%s"]}}}]}
-                    """.formatted(operator, path)));
+                    "Condition":{"%s":{"aws:PrincipalOrgID":["%s"]}}}]}
+                    """.formatted(operator, organization)));
         }
+    }
+
+    @Test
+    void aPrincipalOrgPathAloneIsPublic() {
+        // S3's page names its principal keys only by example, and the IAM user guide names the ones it reads,
+        // aws:PrincipalOrgID, aws:PrincipalAccount and aws:PrincipalArn; no AWS page names aws:PrincipalOrgPaths.
+        assertTrue(isPublic("""
+                {"Statement":[{"Principal":"*","Resource":"*","Action":"s3:GetObject","Effect":"Allow",
+                "Condition":{"ForAnyValue:StringLike":{"aws:PrincipalOrgPaths":
+                ["o-a1b2c3d4e5/r-ab12/ou-ab12-11111111/"]}}}]}
+                """));
     }
 
     @Test
@@ -201,6 +241,27 @@ class S3PublicPolicyStatusTest {
                 {"Statement":[{"NotPrincipal":{"AWS":"arn:aws:iam::111122223333:root"},
                 "Resource":"*","Action":"s3:GetObject","Effect":"Allow"}]}
                 """));
+    }
+
+    @Test
+    void anAllowSpelledInAnotherCaseIsNotPublic() {
+        assertFalse(isPublic("""
+                {"Statement":[{"Principal":"*","Resource":"*","Action":"s3:PutObject","Effect":"allow"}]}
+                """));
+    }
+
+    @Test
+    void aNotPrincipalThatNamesNobodyIsStillPublic() {
+        // S3 "begins by assuming that the policy is public" and calls it non-public only when it
+        // grants "only to fixed values" of a principal or a recognised condition key (S3 User
+        // Guide, "The meaning of public"). A NotPrincipal pins no principal to a fixed value, so
+        // the status stays public even where the readers that decide a request, held to who the
+        // statement covers, grant nobody anything.
+        for (String notPrincipal : List.of("[]", "[123]", "{}", "{\"AWS\":[]}")) {
+            assertTrue(isPublic("{\"Statement\":[{\"NotPrincipal\":" + notPrincipal
+                    + ",\"Resource\":\"*\",\"Action\":\"s3:GetObject\",\"Effect\":\"Allow\"}]}"),
+                    notPrincipal);
+        }
     }
 
     @Test

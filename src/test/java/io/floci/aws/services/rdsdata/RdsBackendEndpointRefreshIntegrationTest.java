@@ -1,7 +1,5 @@
 package io.floci.aws.services.rdsdata;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.command.CreateContainerResponse;
 import com.github.dockerjava.api.command.CreateNetworkResponse;
@@ -10,14 +8,13 @@ import com.github.dockerjava.api.model.ContainerNetwork;
 import com.github.dockerjava.api.model.ExposedPort;
 import com.github.dockerjava.api.model.HostConfig;
 import com.github.dockerjava.api.model.Network;
-import com.github.dockerjava.core.DefaultDockerClientConfig;
-import com.github.dockerjava.core.DockerClientImpl;
-import com.github.dockerjava.httpclient5.ApacheDockerHttpClient;
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.docker.ContainerDetector;
 import io.floci.aws.core.common.docker.ContainerExec;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager;
-import io.floci.aws.services.lambda.launcher.ImageCacheService;
+import io.floci.aws.core.common.docker.ImageCacheService;
+import io.floci.aws.core.common.jdbc.JdbcConnections;
 import io.floci.aws.services.rds.container.RdsBackendEndpointResolver;
 import io.floci.aws.services.rds.container.RdsBackendGate;
 import io.floci.aws.services.rds.model.DatabaseEngine;
@@ -26,7 +23,11 @@ import io.floci.aws.services.rds.proxy.RdsProxyTlsCertificates;
 import io.floci.aws.services.rds.proxy.RdsSigV4Validator;
 import io.floci.aws.services.secretsmanager.SecretsManagerService;
 import io.floci.aws.services.secretsmanager.model.SecretVersion;
+import io.floci.aws.testing.ParallelLocks;
+import io.floci.aws.testing.TcpListenerProbe;
+import io.floci.aws.testing.TestDockerClients;
 import io.floci.aws.testutil.FreePorts;
+import org.awaitility.core.ConditionTimeoutException;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -34,12 +35,13 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
-import java.net.Socket;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Duration;
@@ -49,6 +51,7 @@ import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -61,6 +64,7 @@ import static org.mockito.Mockito.when;
 
 @Tag("docker")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
+@ResourceLock(ParallelLocks.PORTS)
 class RdsBackendEndpointRefreshIntegrationTest {
 
     private static final String IMAGE = "postgres:16.3-alpine";
@@ -76,7 +80,7 @@ class RdsBackendEndpointRefreshIntegrationTest {
             "arn:aws:secretsmanager:us-east-1:000000000000:secret:data-refresh";
     private static final int POSTGRES_PORT = 5432;
 
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final ObjectMapper objectMapper = JacksonConfig.jsonMapper();
     private final List<RdsAuthProxy> proxies = new ArrayList<>();
     private DockerClient dockerClient;
     private ContainerLifecycleManager lifecycleManager;
@@ -91,16 +95,7 @@ class RdsBackendEndpointRefreshIntegrationTest {
     @BeforeAll
     void connectToDocker() {
         try {
-            DefaultDockerClientConfig clientConfig = DefaultDockerClientConfig
-                    .createDefaultConfigBuilder()
-                    .build();
-            ApacheDockerHttpClient httpClient = new ApacheDockerHttpClient.Builder()
-                    .dockerHost(clientConfig.getDockerHost())
-                    .maxConnections(10)
-                    .connectionTimeout(Duration.ofSeconds(10))
-                    .responseTimeout(Duration.ofMinutes(5))
-                    .build();
-            dockerClient = DockerClientImpl.getInstance(clientConfig, httpClient);
+            dockerClient = TestDockerClients.local();
             dockerClient.pingCmd().exec();
             dockerClient.pullImageCmd(IMAGE).start().awaitCompletion(120, TimeUnit.SECONDS);
         } catch (Exception e) {
@@ -110,7 +105,7 @@ class RdsBackendEndpointRefreshIntegrationTest {
         ContainerDetector detector = mock(ContainerDetector.class);
         when(detector.isRunningInContainer()).thenReturn(true);
         lifecycleManager = new ContainerLifecycleManager(
-                dockerClient, mock(ImageCacheService.class), detector, mock(EmulatorConfig.class));
+                dockerClient, dockerClient, mock(ImageCacheService.class), detector, mock(EmulatorConfig.class));
     }
 
     @AfterAll
@@ -212,7 +207,7 @@ class RdsBackendEndpointRefreshIntegrationTest {
         dockerClient.startContainerCmd(firstContainerId).exec();
         waitForPostgres(firstContainerId);
         assertEquals(secondAddress, containerAddress(firstContainerId));
-        assertFalse(canConnect(firstAddress, POSTGRES_PORT),
+        assertFalse(TcpListenerProbe.accepts(new InetSocketAddress(firstAddress, POSTGRES_PORT)),
                 "the stale backend address must be unused in this scenario");
 
         assertAll("both data planes follow the runtime when its old address is unused",
@@ -265,7 +260,7 @@ class RdsBackendEndpointRefreshIntegrationTest {
         request.put("database", DATABASE);
         request.put("sql", "SELECT system_identifier::text FROM pg_control_system()");
         ObjectNode response = dataService.executeStatement(request, REGION);
-        String value = response.path("records").path(0).path(0).path("stringValue").asText();
+        String value = response.path("records").path(0).path(0).path("stringValue").asString();
         assertFalse(value.isBlank(), "PostgreSQL must return its system identifier");
         return value;
     }
@@ -312,7 +307,7 @@ class RdsBackendEndpointRefreshIntegrationTest {
         properties.setProperty("user", USER);
         properties.setProperty("password", PASSWORD);
         properties.setProperty("sslmode", "disable");
-        try (Connection connection = DriverManager.getConnection(
+        try (Connection connection = JdbcConnections.open(
                 "jdbc:postgresql://127.0.0.1:" + proxyPort + "/" + DATABASE, properties);
              Statement statement = connection.createStatement();
              ResultSet result = statement.executeQuery(
@@ -345,25 +340,12 @@ class RdsBackendEndpointRefreshIntegrationTest {
     }
 
     private static boolean canConnectEventually(String host, int port) {
-        for (int attempt = 0; attempt < 20; attempt++) {
-            if (canConnect(host, port)) {
-                return true;
-            }
-            try {
-                Thread.sleep(250);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return false;
-            }
-        }
-        return false;
-    }
-
-    private static boolean canConnect(String host, int port) {
-        try (Socket socket = new Socket()) {
-            socket.connect(new InetSocketAddress(host, port), 1000);
+        InetSocketAddress endpoint = new InetSocketAddress(host, port);
+        try {
+            await().atMost(Duration.ofSeconds(5)).pollDelay(Duration.ZERO).pollInterval(Duration.ofMillis(250))
+                    .until(() -> TcpListenerProbe.accepts(endpoint));
             return true;
-        } catch (IOException e) {
+        } catch (ConditionTimeoutException unreachable) {
             return false;
         }
     }

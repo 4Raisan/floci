@@ -1,9 +1,14 @@
 package io.floci.aws.services.ec2;
 
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.common.AvailabilityZoneIds;
+import io.floci.aws.core.common.AvailabilityZones;
 import io.floci.aws.core.common.AwsRegions;
+import io.floci.aws.core.common.dns.DnsClientVpcSource;
+import io.floci.aws.services.ec2.Ec2InstanceCredentials.RoleDelivery;
 import io.floci.aws.services.ec2.model.GroupIdentifier;
 import io.floci.aws.services.ec2.model.Instance;
+import io.floci.aws.services.ec2.model.InstanceNetworkInterface;
 import io.floci.aws.services.ec2.model.Tag;
 import io.floci.aws.services.ec2instanceconnect.InstanceConnectKeys;
 import io.floci.aws.services.iam.IamService;
@@ -20,6 +25,7 @@ import io.vertx.ext.web.RoutingContext;
 import io.vertx.ext.web.handler.BodyHandler;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import jakarta.inject.Provider;
 import org.jboss.logging.Logger;
 
 import java.net.URLDecoder;
@@ -29,11 +35,13 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
@@ -47,7 +55,7 @@ import java.util.function.BiFunction;
  * to obtain temporary credentials backed by the instance's IAM instance profile.
  */
 @ApplicationScoped
-public class Ec2MetadataServer {
+public class Ec2MetadataServer implements DnsClientVpcSource {
 
     private static final Logger LOG = Logger.getLogger(Ec2MetadataServer.class);
     private static final DateTimeFormatter ISO = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'")
@@ -61,21 +69,35 @@ public class Ec2MetadataServer {
     private final EmulatorConfig config;
     private final Ec2InstanceCredentials credentials;
     private final Clock clock;
+    private final Provider<Ec2Service> ec2Service;
 
     /** IMDSv2: token value → Instance */
     private final Map<String, SessionToken> tokens = new ConcurrentHashMap<>();
     /** IMDSv1 fallback: container bridge IP → Instance */
     private final Map<String, Instance> containerIpToInstance = new ConcurrentHashMap<>();
+    /** IMDS registrations may survive a stopped workload in a retained helper namespace. */
+    // Keep revocation visible to in-flight restarts without retaining discarded instances.
+    private final Map<Instance, DnsSuspension> dnsSuspendedInstances =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    private final Set<Instance> credentialsRevoked = Collections.newSetFromMap(
+            Collections.synchronizedMap(new WeakHashMap<>()));
     /** Cluster nodes whose instance-profile identity their registrar synthesizes rather than IAM holding it. */
     private final Set<Instance> synthesizedProfiles = ConcurrentHashMap.newKeySet();
+    /** The addresses of the relays that name each caller in X-Forwarded-For, which is read from them alone. */
+    private final Set<String> forwarders = ConcurrentHashMap.newKeySet();
 
     private volatile HttpServer httpServer;
     private final InstanceConnectKeys instanceConnect;
 
     @Inject
     public Ec2MetadataServer(Vertx vertx, EmulatorConfig config, IamService iamService,
-                             InstanceConnectKeys instanceConnect) {
-        this(vertx, config, iamService, Clock.systemUTC(), instanceConnect);
+                             InstanceConnectKeys instanceConnect, Provider<Ec2Service> ec2Service) {
+        this(vertx, config, iamService, Clock.systemUTC(), instanceConnect, ec2Service);
+    }
+
+    Ec2MetadataServer(Vertx vertx, EmulatorConfig config, IamService iamService,
+                      InstanceConnectKeys instanceConnect) {
+        this(vertx, config, iamService, Clock.systemUTC(), instanceConnect, null);
     }
 
     Ec2MetadataServer(Vertx vertx, EmulatorConfig config, IamService iamService, Clock clock) {
@@ -84,11 +106,17 @@ public class Ec2MetadataServer {
 
     Ec2MetadataServer(Vertx vertx, EmulatorConfig config, IamService iamService, Clock clock,
                       InstanceConnectKeys instanceConnect) {
+        this(vertx, config, iamService, clock, instanceConnect, null);
+    }
+
+    Ec2MetadataServer(Vertx vertx, EmulatorConfig config, IamService iamService, Clock clock,
+                      InstanceConnectKeys instanceConnect, Provider<Ec2Service> ec2Service) {
         this.vertx = vertx;
         this.config = config;
         this.credentials = new Ec2InstanceCredentials(iamService);
         this.clock = clock;
         this.instanceConnect = instanceConnect;
+        this.ec2Service = ec2Service;
     }
 
     /** EC2 Instance Connect's signing material, for installing its trust anchor in guests; empty in tests. */
@@ -96,10 +124,31 @@ public class Ec2MetadataServer {
         return Optional.ofNullable(instanceConnect);
     }
 
+    /**
+     * Trusts the relay at {@code address}, which holds 169.254.169.254 for containers that cannot hold it themselves and
+     * names each caller's address in {@code X-Forwarded-For}: a request from it is answered for that caller.
+     */
+    public void trustForwarder(String address) {
+        if (address != null && !address.isBlank()) {
+            forwarders.add(address);
+        }
+    }
+
+    /** Stops trusting the relay at {@code address}, which has gone. */
+    public void distrustForwarder(String address) {
+        if (address != null) {
+            forwarders.remove(address);
+        }
+    }
+
     /** Called by Ec2ContainerManager after a container starts to register its IP. */
     public void registerContainer(String containerIp, String instanceId, Instance instance) {
         if (containerIp != null && !containerIp.isBlank()) {
-            credentials.register(instance);
+            synchronized (instance) {
+                if (!credentialsRevoked.contains(instance)) {
+                    credentials.register(instance);
+                }
+            }
             containerIpToInstance.put(containerIp, instance);
             LOG.debugv("IMDS: registered container {0} → instance {1}", containerIp, instanceId);
         }
@@ -109,6 +158,14 @@ public class Ec2MetadataServer {
     public void unregisterContainer(String containerIp, Instance instance) {
         if (containerIp != null && instance != null) {
             containerIpToInstance.remove(containerIp, instance);
+        }
+    }
+
+    void rollbackContainerRegistration(String containerIp, Instance instance) {
+        containerIpToInstance.remove(containerIp, instance);
+        if (!containerIpToInstance.containsValue(instance)) {
+            credentials.unregister(instance);
+            tokens.values().removeIf(token -> token.instance() == instance);
         }
     }
 
@@ -133,11 +190,71 @@ public class Ec2MetadataServer {
 
     public void unregisterInstance(Instance instance) {
         if (instance != null) {
+            suspendDns(instance);
+            containerIpToInstance.entrySet().removeIf(entry -> entry.getValue() == instance);
             synthesizedProfiles.remove(instance);
             credentials.unregister(instance);
             tokens.values().removeIf(token -> token.instance() == instance);
-            containerIpToInstance.entrySet().removeIf(entry -> entry.getValue() == instance);
         }
+    }
+
+    /** Revoke guest authentication independently of its retained Docker address ownership. */
+    void revokeInstanceCredentials(Instance instance) {
+        synchronized (instance) {
+            credentialsRevoked.add(instance);
+            credentials.unregister(instance);
+            tokens.values().removeIf(token -> token.instance() == instance);
+        }
+    }
+
+    static final class DnsSuspension {
+    }
+
+    DnsSuspension suspendDns(Instance instance) {
+        DnsSuspension suspension = new DnsSuspension();
+        dnsSuspendedInstances.put(instance, suspension);
+        return suspension;
+    }
+
+    void suspendContainerDns(String containerId) {
+        if (containerId == null || containerId.isBlank()) {
+            return;
+        }
+        for (Instance instance : containerIpToInstance.values()) {
+            synchronized (instance) {
+                if (containerId.equals(instance.getDockerContainerId())) {
+                    suspendDns(instance);
+                }
+            }
+        }
+    }
+
+    DnsSuspension dnsSuspension(Instance instance) {
+        return dnsSuspendedInstances.get(instance);
+    }
+
+    void resumeDns(Instance instance, DnsSuspension suspension) {
+        if (suspension != null) {
+            dnsSuspendedInstances.remove(instance, suspension);
+        }
+    }
+
+    @Override
+    public Optional<ClientVpc> vpcForClient(String clientAddress) {
+        if (clientAddress == null || clientAddress.isBlank()) {
+            return Optional.empty();
+        }
+        Instance instance = containerIpToInstance.get(clientAddress);
+        if (instance == null || dnsSuspendedInstances.containsKey(instance) || instance.getOwnerId() == null || instance.getOwnerId().isBlank()
+                || instance.getRegion() == null || instance.getRegion().isBlank()
+                || instance.getVpcId() == null || instance.getVpcId().isBlank()) {
+            return Optional.empty();
+        }
+        ClientVpc origin = new ClientVpc(instance.getOwnerId(), instance.getRegion(), instance.getVpcId());
+        if (dnsSuspendedInstances.containsKey(instance) || containerIpToInstance.get(clientAddress) != instance) {
+            return Optional.empty();
+        }
+        return Optional.of(origin);
     }
 
     Optional<Instance> registeredContainer(String containerIp) {
@@ -172,10 +289,17 @@ public class Ec2MetadataServer {
         router.get("/latest/meta-data/hostname").handler(ctx -> handleText(ctx, inst -> inst.getPrivateDnsName()));
         router.get("/latest/meta-data/mac").handler(ctx -> handleMac(ctx));
         router.get("/latest/meta-data/security-groups").handler(ctx -> handleSecurityGroups(ctx));
-        router.get("/latest/meta-data/placement/availability-zone").handler(ctx -> handleText(ctx, inst ->
-                inst.getPlacement() != null
-                        ? inst.getPlacement().getAvailabilityZone()
-                        : config.defaultAvailabilityZone()));
+        // The primary interface's IPv6 address; per-interface fields share the live network metadata view below.
+        router.get("/latest/meta-data/ipv6")
+                .handler(ctx -> handleText(ctx, Ec2MetadataServer::primaryIpv6));
+        router.get("/latest/meta-data/network/interfaces/macs").blockingHandler(this::handleNetworkMetadata);
+        router.get("/latest/meta-data/network/interfaces/macs/").blockingHandler(this::handleNetworkMetadata);
+        router.get("/latest/meta-data/network/interfaces/macs/*").blockingHandler(this::handleNetworkMetadata);
+
+        router.get("/latest/meta-data/placement/availability-zone").handler(ctx -> handleText(ctx,
+                this::availabilityZone));
+        router.get("/latest/meta-data/placement/availability-zone-id").handler(ctx -> handleText(ctx, inst ->
+                AvailabilityZoneIds.forZoneName(inst.getRegion(), availabilityZone(inst))));
         router.get("/latest/meta-data/placement/region").handler(ctx -> handleText(ctx, inst -> inst.getRegion()));
         router.get("/latest/meta-data/iam/info").handler(ctx -> handleIamInfo(ctx));
         router.get("/latest/meta-data/iam/security-credentials/").handler(ctx -> handleCredentialsList(ctx));
@@ -209,7 +333,7 @@ public class Ec2MetadataServer {
         router.get("/latest/dynamic/instance-identity/document").handler(ctx -> handleIdentityDocument(ctx));
 
         httpServer = vertx.createHttpServer();
-        httpServer.requestHandler(router).listen(port, result -> {
+        httpServer.requestHandler(router).listen(port).onComplete(result -> {
             if (result.succeeded()) {
                 LOG.infof("EC2 IMDS server listening on port %d", port);
                 future.complete(null);
@@ -225,7 +349,9 @@ public class Ec2MetadataServer {
         credentials.clear();
         tokens.clear();
         containerIpToInstance.clear();
+        dnsSuspendedInstances.clear();
         synthesizedProfiles.clear();
+        forwarders.clear();
         if (httpServer != null) {
             httpServer.close();
             httpServer = null;
@@ -246,13 +372,17 @@ public class Ec2MetadataServer {
         Instance inst = resolveInstanceByIp(ctx);
         String token = UUID.randomUUID().toString().replace("-", "");
         if (inst != null) {
-            Instant now = clock.instant();
-            tokens.values().removeIf(existing -> existing.isExpiredAt(now));
-            tokens.put(token, new SessionToken(inst, now.plusSeconds(ttlSeconds)));
+            synchronized (inst) {
+                if (!credentialsRevoked.contains(inst)) {
+                    Instant now = clock.instant();
+                    tokens.values().removeIf(existing -> existing.isExpiredAt(now));
+                    tokens.put(token, new SessionToken(inst, now.plusSeconds(ttlSeconds)));
+                }
+            }
         }
         else {
             LOG.debugv("IMDS: token requested from {0}, which is not a registered EC2 container; "
-                    + "metadata requests with this token will fail", ctx.request().remoteAddress().host());
+                    + "metadata requests with this token will fail", callerAddress(ctx));
         }
 
         ctx.response()
@@ -340,6 +470,47 @@ public class Ec2MetadataServer {
                 .end(mac != null ? mac : "02:42:ac:11:00:02");
     }
 
+    /** The primary interface's first IPv6 address, the {@code meta-data/ipv6} answer; null without one. */
+    static String primaryIpv6(Instance inst) {
+        for (InstanceNetworkInterface eni : inst.getNetworkInterfaces()) {
+            if (eni.getDeviceIndex() == 0 && !eni.getIpv6Addresses().isEmpty()) {
+                return eni.getIpv6Addresses().get(0);
+            }
+        }
+        return null;
+    }
+
+    private void handleNetworkMetadata(RoutingContext ctx) {
+        Instance instance = resolveInstance(ctx);
+        if (instance == null) {
+            return;
+        }
+        Map<String, Map<String, String>> interfaces = ec2Service == null ? Map.of()
+                : ec2Service.get().networkMetadata(instance);
+        String path = ctx.normalizedPath().substring("/latest/meta-data/network/interfaces/macs".length());
+        String value = null;
+        if (path.isEmpty() || "/".equals(path)) {
+            value = String.join("\n", interfaces.keySet().stream().sorted().map(mac -> mac + "/").toList());
+        } else {
+            String[] parts = path.substring(1).split("/", -1);
+            Map<String, String> fields = interfaces.entrySet().stream()
+                    .filter(entry -> entry.getKey().equalsIgnoreCase(parts[0]))
+                    .map(Map.Entry::getValue).findFirst().orElse(null);
+            if (fields != null) {
+                if (parts.length == 1 || (parts.length == 2 && parts[1].isEmpty())) {
+                    value = String.join("\n", fields.keySet().stream().sorted().toList());
+                } else if (parts.length == 2) {
+                    value = fields.get(parts[1]);
+                }
+            }
+        }
+        if (value == null || value.isBlank()) {
+            ctx.response().setStatusCode(404).end("not-available");
+        } else {
+            ctx.response().putHeader("content-type", "text/plain").end(value);
+        }
+    }
+
     private void handleSecurityGroups(RoutingContext ctx) {
         Instance inst = resolveInstance(ctx);
         if (inst == null) {
@@ -401,7 +572,12 @@ public class Ec2MetadataServer {
         if (inst == null) {
             return;
         }
-        Optional<SessionCredential> result = credentials.get(inst, ctx.pathParam("role"), Instant.now());
+        // A request resolved to an instance with a token presented one that is valid: any other token
+        // was refused above, so the token's presence is what tells IMDSv2 from IMDSv1.
+        String token = ctx.request().getHeader("x-aws-ec2-metadata-token");
+        RoleDelivery delivery = token != null && !token.isBlank()
+                ? RoleDelivery.IMDS_V2 : RoleDelivery.IMDS_V1;
+        Optional<SessionCredential> result = credentials.get(inst, ctx.pathParam("role"), delivery, Instant.now());
         if (result.isEmpty()) {
             ctx.response().setStatusCode(404).end();
             return;
@@ -440,6 +616,12 @@ public class Ec2MetadataServer {
             return;
         }
         ctx.response().putHeader("content-type", "application/json").end(credentialsJson(result.get()));
+    }
+
+    /** The instance's zone; one without a placement is in the default zone of its Region. */
+    private String availabilityZone(Instance inst) {
+        return inst.getPlacement() != null ? inst.getPlacement().getAvailabilityZone()
+                : AvailabilityZones.defaultFor(inst.getRegion(), config);
     }
 
     /** The account that launched the instance; instances persisted before it was recorded belong to the default one. */
@@ -519,14 +701,15 @@ public class Ec2MetadataServer {
         if (inst == null) {
             return;
         }
-        String body = instanceIdentityDocument(inst, ownerAccount(inst), config.defaultAvailabilityZone());
+        String body = instanceIdentityDocument(inst, ownerAccount(inst),
+                AvailabilityZones.defaultFor(inst.getRegion(), config));
         ctx.response().setStatusCode(200)
                 .putHeader("content-type", "application/json")
                 .end(body);
     }
 
     /**
-     * {@code defaultAvailabilityZone} answers for an instance with no placement, the same configured
+     * {@code defaultAvailabilityZone} answers for an instance with no placement, the same
      * zone {@code /latest/meta-data/placement/availability-zone} reports for it.
      */
     static String instanceIdentityDocument(Instance inst, String accountId, String defaultAvailabilityZone) {
@@ -549,8 +732,15 @@ public class Ec2MetadataServer {
     // ── Instance resolution ───────────────────────────────────────────────────
 
     private Instance resolveInstanceByIp(RoutingContext ctx) {
-        String remoteIp = ctx.request().remoteAddress().host();
-        return containerIpToInstance.get(remoteIp);
+        Instance instance = containerIpToInstance.get(callerAddress(ctx));
+        return instance != null && credentialsRevoked.contains(instance) ? null : instance;
+    }
+
+    // The caller's address: the request's own, or the one a trusted relay names for its caller.
+    private String callerAddress(RoutingContext ctx) {
+        String remote = ctx.request().remoteAddress().host();
+        String forwarded = forwarders.contains(remote) ? ctx.request().getHeader("X-Forwarded-For") : null;
+        return forwarded != null && !forwarded.isBlank() ? forwarded.trim() : remote;
     }
 
     /**
@@ -572,8 +762,7 @@ public class Ec2MetadataServer {
     }
 
     private Instance resolveInstance(RoutingContext ctx) {
-        String remoteIp = ctx.request().remoteAddress().host();
-        Instance inst = containerIpToInstance.get(remoteIp);
+        Instance inst = resolveInstanceByIp(ctx);
 
         // IMDSv2: a presented token must be valid; an invalid or expired one gets 401 so the
         // caller fetches a new token. A token is not valid on another instance, so a caller whose
@@ -583,7 +772,8 @@ public class Ec2MetadataServer {
         String token = ctx.request().getHeader("x-aws-ec2-metadata-token");
         if (token != null && !token.isBlank()) {
             SessionToken session = tokens.get(token);
-            if (session != null && !session.isExpiredAt(clock.instant())) {
+            if (session != null && !credentialsRevoked.contains(session.instance())
+                    && !session.isExpiredAt(clock.instant())) {
                 if (inst != null && !Objects.equals(inst.getInstanceId(), session.instance().getInstanceId())) {
                     ctx.response().setStatusCode(401).end();
                     return null;
@@ -600,7 +790,7 @@ public class Ec2MetadataServer {
         }
 
         if (inst == null) {
-            String message = unregisteredContainerMessage(remoteIp);
+            String message = unregisteredContainerMessage(callerAddress(ctx));
             LOG.warnv("IMDS: {0}", message);
             ctx.response().setStatusCode(404)
                     .putHeader("content-type", "text/plain")

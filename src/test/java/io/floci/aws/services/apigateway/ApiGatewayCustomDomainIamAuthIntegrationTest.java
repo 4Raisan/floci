@@ -1,10 +1,11 @@
 package io.floci.aws.services.apigateway;
 
+import io.floci.aws.testing.RdsMockProfile;
 import io.floci.aws.testutil.ExecuteApiRequestSigner;
 import io.quarkus.test.junit.QuarkusTest;
-import io.quarkus.test.junit.QuarkusTestProfile;
 import io.quarkus.test.junit.TestProfile;
 import io.restassured.http.ContentType;
+import io.restassured.specification.RequestSpecification;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
@@ -14,7 +15,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Instant;
 import java.util.Map;
+import java.util.function.Supplier;
 
+import static io.floci.aws.services.apigateway.ApiGatewayMockMethodFixtures.createMockMethod;
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.notNullValue;
@@ -24,18 +27,14 @@ import static org.hamcrest.Matchers.notNullValue;
  * actually sends, {@code Host: <domain>} and the base-path-mapped path, while the custom domain
  * filter rewrites the URI onto {@code /execute-api/...} before dispatch. Verification has to run
  * against the signed form, so the rewritten path must not leak into the canonical request.
+ *
+ * <p>The class runs on {@link RdsMockProfile}, which turns IoT off, so the invocation controllers
+ * are checked with IoT's data-plane host routing out of the way.
  */
 @QuarkusTest
-@TestProfile(ApiGatewayCustomDomainIamAuthIntegrationTest.IotDisabled.class)
+@TestProfile(RdsMockProfile.class)
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 class ApiGatewayCustomDomainIamAuthIntegrationTest {
-
-    public static class IotDisabled implements QuarkusTestProfile {
-        @Override
-        public Map<String, String> getConfigOverrides() {
-            return Map.of("floci.services.iot.enabled", "false");
-        }
-    }
 
     private static final String REGION = "us-east-1";
     private static final String ACCESS_KEY = "test";
@@ -43,6 +42,7 @@ class ApiGatewayCustomDomainIamAuthIntegrationTest {
     private static final String STAGE = "prod";
     private static final String DOMAIN = "iam.example.com";
     private static final String BASE_PATH = "v1";
+    private static final Supplier<RequestSpecification> JSON_REQUEST = () -> given().contentType(ContentType.JSON);
 
     private static String apiId;
 
@@ -59,8 +59,8 @@ class ApiGatewayCustomDomainIamAuthIntegrationTest {
         String rootId = given().when().get("/restapis/" + apiId + "/resources")
                 .then().statusCode(200)
                 .extract().path("item[0].id");
-        createMockMethod(rootId, "iam", "AWS_IAM");
-        createMockMethod(rootId, "public", "NONE");
+        createMockMethod(JSON_REQUEST, apiId, rootId, "iam", "GET", "AWS_IAM");
+        createMockMethod(JSON_REQUEST, apiId, rootId, "public", "GET", "NONE");
 
         String deploymentId = given().contentType(ContentType.JSON)
                 .body("{\"description\":\"v1\"}")
@@ -74,7 +74,8 @@ class ApiGatewayCustomDomainIamAuthIntegrationTest {
 
         given().contentType(ContentType.JSON)
                 .body("{\"domainName\":\"" + DOMAIN + "\","
-                        + "\"certificateArn\":\"arn:aws:acm:us-east-1:123456789012:certificate/abc\"}")
+                        + "\"regionalCertificateArn\":\"arn:aws:acm:us-east-1:123456789012:certificate/abc\","
+                        + "\"endpointConfiguration\":{\"types\":[\"REGIONAL\"]}}")
                 .when().post("/domainnames")
                 .then().statusCode(201)
                 .body("regionalDomainName", equalTo(DOMAIN + ".regional.local"));
@@ -82,32 +83,6 @@ class ApiGatewayCustomDomainIamAuthIntegrationTest {
                 .body("{\"basePath\":\"" + BASE_PATH + "\",\"restApiId\":\"" + apiId + "\","
                         + "\"stage\":\"" + STAGE + "\"}")
                 .when().post("/domainnames/" + DOMAIN + "/basepathmappings")
-                .then().statusCode(201);
-    }
-
-    private static void createMockMethod(String rootId, String pathPart, String authorizationType) {
-        String resourceId = given().contentType(ContentType.JSON)
-                .body("{\"pathPart\":\"" + pathPart + "\"}")
-                .when().post("/restapis/" + apiId + "/resources/" + rootId)
-                .then().statusCode(201)
-                .extract().path("id");
-        String methodPath = "/restapis/" + apiId + "/resources/" + resourceId + "/methods/GET";
-        given().contentType(ContentType.JSON)
-                .body("{\"authorizationType\":\"" + authorizationType + "\"}")
-                .when().put(methodPath)
-                .then().statusCode(201);
-        given().contentType(ContentType.JSON)
-                .body("{\"responseParameters\":{}}")
-                .when().put(methodPath + "/responses/200")
-                .then().statusCode(201);
-        given().contentType(ContentType.JSON)
-                .body("{\"type\":\"MOCK\",\"requestTemplates\":{\"application/json\":\"{\\\"statusCode\\\": 200}\"}}")
-                .when().put(methodPath + "/integration")
-                .then().statusCode(201);
-        given().contentType(ContentType.JSON)
-                .body("{\"selectionPattern\":\"\",\"responseTemplates\":"
-                        + "{\"application/json\":\"{\\\"reached\\\":\\\"integration\\\"}\"}}")
-                .when().put(methodPath + "/integration/responses/200")
                 .then().statusCode(201);
     }
 

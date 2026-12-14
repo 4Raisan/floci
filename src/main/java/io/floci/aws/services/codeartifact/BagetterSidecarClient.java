@@ -1,10 +1,11 @@
 package io.floci.aws.services.codeartifact;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.core.common.StreamingResponses;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.InputStream;
 import java.net.URI;
@@ -210,7 +211,7 @@ public class BagetterSidecarClient implements RepositorySidecarManager {
         for (JsonNode page : index.get().path("items")) {
             JsonNode items = page.path("items");
             if (!items.isArray()) {
-                String pageId = page.path("@id").asText("");
+                String pageId = JsonNodes.asText(page.path("@id"), "");
                 items = pageId.isEmpty() ? null : getJsonAbsolute(pageId).map(p -> p.path("items")).orElse(null);
                 if (items == null) {
                     continue;
@@ -218,8 +219,8 @@ public class BagetterSidecarClient implements RepositorySidecarManager {
             }
             for (JsonNode entry : items) {
                 JsonNode catalogEntry = entry.path("catalogEntry");
-                String version = catalogEntry.path("version").asText("");
-                String publishedText = catalogEntry.path("published").asText("");
+                String version = JsonNodes.asText(catalogEntry.path("version"), "");
+                String publishedText = JsonNodes.asText(catalogEntry.path("published"), "");
                 if (version.isEmpty() || publishedText.isEmpty()) {
                     continue;
                 }
@@ -277,7 +278,7 @@ public class BagetterSidecarClient implements RepositorySidecarManager {
                 return result;
             }
             for (JsonNode entry : data) {
-                result.add(new PackageIdentifier(null, entry.path("id").asText("").toLowerCase(Locale.ROOT)));
+                result.add(new PackageIdentifier(null, JsonNodes.asText(entry.path("id"), "").toLowerCase(Locale.ROOT)));
             }
             skip += data.size();
         }
@@ -538,6 +539,35 @@ public class BagetterSidecarClient implements RepositorySidecarManager {
     }
 
     /**
+     * Reads {@code <dependencies>} straight off the same real {@code .nuspec}
+     * {@link #fetchPackageVersionReadme} already fetches and parses, via
+     * {@link NuspecXml#dependencies}. NuGet never carries {@code dependencyType} (AWS's own docs:
+     * "the dependencyType field is never set for NuGet packages") and has no namespace component,
+     * so every entry maps straight across with both left {@code null}.
+     */
+    @Override
+    public List<CodeArtifactService.PackageDependency> listPackageVersionDependencies(
+            String repositoryContainerId, String domain, String repository, String namespace, String packageName,
+            String version) {
+        String lowerId = packageName.toLowerCase(Locale.ROOT);
+        Optional<String> normalizedVersion = matchVersion(repositoryContainerId, lowerId, version);
+        if (normalizedVersion.isEmpty()) {
+            return List.of();
+        }
+        Optional<byte[]> nuspec = getBytes(repositoryContainerId, "/v3/package/"
+                + SidecarUriUtils.encodeSegment(lowerId) + "/" + SidecarUriUtils.encodeSegment(normalizedVersion.get())
+                + "/" + SidecarUriUtils.encodeSegment(lowerId) + ".nuspec");
+        if (nuspec.isEmpty()) {
+            return List.of();
+        }
+        List<CodeArtifactService.PackageDependency> dependencies = new ArrayList<>();
+        for (NuspecXml.RawDependency raw : NuspecXml.dependencies(nuspec.get())) {
+            dependencies.add(new CodeArtifactService.PackageDependency(null, raw.id(), null, raw.version()));
+        }
+        return dependencies;
+    }
+
+    /**
      * {@code empty()} when {@code version} doesn't match any version BaGetter actually holds for this
      * package, its own normalized form otherwise. BaGetter lists each version it holds already
      * normalized and lowercased (confirmed directly against its own {@code PackageContentController
@@ -581,7 +611,7 @@ public class BagetterSidecarClient implements RepositorySidecarManager {
             throw new IllegalStateException("Could not parse BaGetter's version listing for " + lowerId, e);
         }
         return versions.isArray()
-                ? versions.valueStream().map(JsonNode::asText).toList()
+                ? versions.valueStream().map(JsonNodes::asText).toList()
                 : List.of();
     }
 
