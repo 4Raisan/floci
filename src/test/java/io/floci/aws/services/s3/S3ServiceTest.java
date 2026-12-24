@@ -10,6 +10,7 @@ import io.floci.aws.services.lambda.model.InvocationType;
 import io.floci.aws.services.lambda.model.LambdaFunction;
 import io.floci.aws.services.s3.model.Bucket;
 import io.floci.aws.services.s3.model.ChecksumType;
+import io.floci.aws.services.s3.model.CopyObjectOptions;
 import io.floci.aws.services.s3.model.FilterRule;
 import io.floci.aws.services.s3.model.GetObjectAttributesResult;
 import io.floci.aws.services.s3.model.LambdaNotification;
@@ -17,6 +18,7 @@ import io.floci.aws.services.s3.model.MultipartUpload;
 import io.floci.aws.services.s3.model.NotificationConfiguration;
 import io.floci.aws.services.s3.model.ObjectAttributeName;
 import io.floci.aws.services.s3.model.PutObjectOptions;
+import io.floci.aws.services.s3.model.RedirectAllRequestsTo;
 import io.floci.aws.services.s3.model.S3Object;
 import io.floci.aws.services.s3.model.WebsiteConfiguration;
 import io.floci.core.storage.HybridStorage;
@@ -28,11 +30,13 @@ import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -76,6 +80,59 @@ class S3ServiceTest {
     void setUp() {
         Path dataRoot = tempDir.resolve("s3");
         s3Service = new S3Service(new InMemoryStorage<>(), new InMemoryStorage<>(), dataRoot, false);
+    }
+
+    @Test
+    void restoringAnOlderBucketSnapshotPreservesItsLoggingConfiguration() {
+        s3Service.createBucket("bucket", "us-east-1");
+        s3Service.createBucket("logs", "us-east-1");
+        String configuration = s3Service.snapshotBucketConfiguration("bucket");
+        ObjectNode snapshot = (ObjectNode) JacksonConfig.jsonMapper().readTree(configuration);
+        snapshot.remove("loggingConfiguration");
+        String logging = "<BucketLoggingStatus><LoggingEnabled><TargetBucket>logs</TargetBucket>"
+                + "<TargetPrefix>access/</TargetPrefix></LoggingEnabled></BucketLoggingStatus>";
+        s3Service.putBucketLogging("bucket", logging);
+
+        s3Service.restoreBucketConfiguration("bucket", snapshot.toString());
+
+        assertEquals(logging, s3Service.getBucketLogging("bucket"));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', textBlock = """
+            <LoggingEnabled/> | MalformedXML | The XML you provided was not well-formed or did not validate against our published schema
+            <LoggingEnabled><TargetBucket/></LoggingEnabled> | InvalidTargetBucketForLogging | The target bucket for logging does not exist
+            """)
+    void enablingLoggingRequiresATargetBucket(String enabled, String expectedCode, String expectedMessage) {
+        s3Service.createBucket("source", "us-east-1");
+        String original = "<BucketLoggingStatus><LoggingEnabled><TargetBucket>source</TargetBucket>"
+                + "<TargetPrefix/></LoggingEnabled></BucketLoggingStatus>";
+        s3Service.putBucketLogging("source", original);
+
+        AwsException error = assertThrows(AwsException.class, () -> s3Service.putBucketLogging("source",
+                "<BucketLoggingStatus>" + enabled + "</BucketLoggingStatus>"));
+        assertEquals(expectedCode, error.getErrorCode());
+        assertEquals(expectedMessage, error.getMessage());
+        assertEquals(400, error.getHttpStatus());
+        assertEquals(original, s3Service.getBucketLogging("source"));
+    }
+
+    @Test
+    void crossRegionLoggingPreservesThePriorConfiguration() {
+        s3Service.createBucket("source", "us-east-1");
+        s3Service.createBucket("other-region", "eu-west-1");
+        String configuration = "<BucketLoggingStatus><LoggingEnabled><TargetBucket>%s</TargetBucket>"
+                + "<TargetPrefix>logs/</TargetPrefix></LoggingEnabled></BucketLoggingStatus>";
+        String original = configuration.formatted("source");
+        s3Service.putBucketLogging("source", original);
+
+        AwsException error = assertThrows(AwsException.class,
+                () -> s3Service.putBucketLogging("source", configuration.formatted("other-region")));
+        assertEquals("CrossLocationLoggingProhibited", error.getErrorCode());
+        assertEquals("Cross-location logging not allowed. Buckets in one geographic location cannot log information "
+                + "to a bucket in another location.", error.getMessage());
+        assertEquals(403, error.getHttpStatus());
+        assertEquals(original, s3Service.getBucketLogging("source"));
     }
 
     /**
@@ -1166,7 +1223,7 @@ class S3ServiceTest {
     }
 
     @Test
-    void eventRecordKeyIsFormUrlEncodedLikeS3() throws IOException {
+    void formEncodedKeyIsFormUrlEncodedLikeS3() throws IOException {
         RecordingLambdaInvoker lambdaInvoker = new RecordingLambdaInvoker();
         S3Service service = bucketNotifyingOnCreation(lambdaInvoker, "notif-s3-encoded-key");
 
@@ -1237,6 +1294,35 @@ class S3ServiceTest {
 
         assertTrue(put.compareTo(stored.getEventSequencer()) > 0, stored.getEventSequencer() + " then " + put);
         assertTrue(deleted.compareTo(put) > 0, put + " then " + deleted);
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = {" "})
+    void notificationUsesDefaultRegionAndPartitionForLegacyBucket(String storedRegion) throws IOException {
+        JsonNode event = notificationForBucketRegion("us-gov-west-1", storedRegion);
+        assertEquals("arn:aws-us-gov:s3:::legacy-bucket", event.path("s3").path("bucket").path("arn").asString());
+        assertEquals("us-gov-west-1", event.path("awsRegion").asString());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"cn-north-1,aws-cn", "us-gov-west-1,aws-us-gov"})
+    void notificationKeepsDeploymentPartitionForLocalRegion(String defaultRegion, String partition) throws IOException {
+        JsonNode event = notificationForBucketRegion(defaultRegion, "local-west-9");
+        assertEquals("arn:" + partition + ":s3:::legacy-bucket", event.path("s3").path("bucket").path("arn").asString());
+        assertEquals("local-west-9", event.path("awsRegion").asString());
+    }
+
+    private JsonNode notificationForBucketRegion(String defaultRegion, String storedRegion) throws IOException {
+        RecordingLambdaInvoker invoker = new RecordingLambdaInvoker();
+        S3Service service = new S3Service(new InMemoryStorage<>(), new InMemoryStorage<>(), tempDir,
+                true, invoker, new RegionResolver(defaultRegion, "000000000000"));
+        service.createBucket("legacy-bucket", storedRegion);
+        service.putBucketNotificationConfiguration("legacy-bucket", lambdaNotificationConfig("", ""), true);
+
+        service.putObject("legacy-bucket", "key", new byte[0], "text/plain", null);
+
+        return onlyRecordedS3Event(invoker);
     }
 
     @Test
@@ -1498,6 +1584,118 @@ class S3ServiceTest {
         S3Service.WebsiteResolution resolution = s3Service.resolveWebsiteRequest("site", "docs", false, UNSIGNED);
 
         assertInstanceOf(S3Service.WebsiteResolution.NotAWebsite.class, resolution);
+    }
+
+    @Test
+    void resolveWebsiteRequestRedirectsObjectCarryingWebsiteRedirectLocation() {
+        websiteBucket("index.html", null);
+        s3Service.putObject("site", "old.html", "moved".getBytes(), "text/html", null,
+                new PutObjectOptions().withWebsiteRedirectLocation("/new.html"));
+
+        S3Service.WebsiteResolution resolution = s3Service.resolveWebsiteRequest("site", "old.html", false, UNSIGNED);
+
+        assertEquals("/new.html",
+                assertInstanceOf(S3Service.WebsiteResolution.RedirectToObjectLocation.class, resolution).location());
+    }
+
+    @Test
+    void resolveWebsiteRequestRedirectsEveryRequestWhenRedirectAllIsConfigured() {
+        s3Service.createBucket("site", "us-east-1");
+        s3Service.putObject("site", "index.html", "hi".getBytes(), "text/html", null);
+        s3Service.putBucketWebsite("site",
+                new WebsiteConfiguration(new RedirectAllRequestsTo("example.com", "https")));
+
+        S3Service.WebsiteResolution root = s3Service.resolveWebsiteRequest("site", "", false, UNSIGNED);
+        S3Service.WebsiteResolution page = s3Service.resolveWebsiteRequest("site", "index.html", false, UNSIGNED);
+
+        assertEquals(new S3Service.WebsiteResolution.RedirectToHost("example.com", "https"), root);
+        assertEquals(new S3Service.WebsiteResolution.RedirectToHost("example.com", "https"), page);
+    }
+
+    @Test
+    void putObjectRejectsWebsiteRedirectLocationWithoutSupportedPrefix() {
+        s3Service.createBucket("site", "us-east-1");
+
+        AwsException e = assertThrows(AwsException.class, () -> s3Service.putObject("site", "page.html",
+                "x".getBytes(), "text/html", null,
+                new PutObjectOptions().withWebsiteRedirectLocation("example.com/page")));
+
+        assertEquals("InvalidRedirectLocation", e.getErrorCode());
+        assertEquals(400, e.getHttpStatus());
+        assertEquals("The website redirect location must have a prefix of '/', 'http://' or 'https://'.",
+                e.getMessage());
+    }
+
+    @Test
+    void completedMultipartUploadKeepsWebsiteRedirectLocation() {
+        s3Service.createBucket("site", "us-east-1");
+        MultipartUpload upload = s3Service.initiateMultipartUpload("site", "moved.bin", "application/octet-stream",
+                Map.of(), null, new PutObjectOptions().withWebsiteRedirectLocation("https://example.com/moved"));
+        s3Service.uploadPart("site", "moved.bin", upload.getUploadId(), 1, "data".getBytes(StandardCharsets.UTF_8));
+
+        S3Object object = s3Service.completeMultipartUpload("site", "moved.bin", upload.getUploadId(),
+                List.of(1), null, null);
+
+        assertEquals("https://example.com/moved", object.getWebsiteRedirectLocation());
+    }
+
+    @Test
+    void copyObjectSetsWebsiteRedirectLocationFromRequestOnly() {
+        s3Service.createBucket("site", "us-east-1");
+        s3Service.putObject("site", "source.html", "x".getBytes(), "text/html", null);
+
+        S3Object copy = s3Service.copyObject("site", "source.html", "site", "alias.html",
+                new CopyObjectOptions().withWebsiteRedirectLocation("/source.html"));
+
+        assertEquals("/source.html", copy.getWebsiteRedirectLocation());
+        assertNull(s3Service.getObject("site", "source.html").getWebsiteRedirectLocation());
+    }
+
+    @Test
+    void resolveWebsiteRequestRedirectsIndexDocumentCarryingWebsiteRedirectLocation() {
+        websiteBucket("index.html", null);
+        s3Service.putObject("site", "index.html", "root".getBytes(), "text/html", null,
+                new PutObjectOptions().withWebsiteRedirectLocation("/root-moved.html"));
+        s3Service.putObject("site", "docs/index.html", "docs".getBytes(), "text/html", null,
+                new PutObjectOptions().withWebsiteRedirectLocation("https://example.com/docs"));
+
+        S3Service.WebsiteResolution root = s3Service.resolveWebsiteRequest("site", "", false, UNSIGNED);
+        S3Service.WebsiteResolution docs = s3Service.resolveWebsiteRequest("site", "docs", true, UNSIGNED);
+
+        assertEquals("/root-moved.html",
+                assertInstanceOf(S3Service.WebsiteResolution.RedirectToObjectLocation.class, root).location());
+        assertEquals("https://example.com/docs",
+                assertInstanceOf(S3Service.WebsiteResolution.RedirectToObjectLocation.class, docs).location());
+    }
+
+    @Test
+    void copyObjectRejectsInvalidWebsiteRedirectLocationBeforeStoringCopy() {
+        s3Service.createBucket("site", "us-east-1");
+        s3Service.putObject("site", "source.html", "x".getBytes(), "text/html", null);
+
+        AwsException e = assertThrows(AwsException.class, () -> s3Service.copyObject("site", "source.html",
+                "site", "alias.html", new CopyObjectOptions().withWebsiteRedirectLocation("ftp://example.com/page")));
+
+        assertEquals("InvalidRedirectLocation", e.getErrorCode());
+        assertEquals(400, e.getHttpStatus());
+        assertThrows(AwsException.class, () -> s3Service.getObject("site", "alias.html"));
+    }
+
+    @Test
+    void putObjectAcceptsWebsiteRedirectLocationUpToTwoKilobytesOnly() {
+        s3Service.createBucket("site", "us-east-1");
+        String atLimit = "/" + "a".repeat(2047);
+        String aboveLimit = "/" + "a".repeat(2048);
+
+        s3Service.putObject("site", "at-limit.html", "x".getBytes(), "text/html", null,
+                new PutObjectOptions().withWebsiteRedirectLocation(atLimit));
+        AwsException e = assertThrows(AwsException.class, () -> s3Service.putObject("site", "above-limit.html",
+                "x".getBytes(), "text/html", null, new PutObjectOptions().withWebsiteRedirectLocation(aboveLimit)));
+
+        assertEquals(atLimit, s3Service.getObject("site", "at-limit.html").getWebsiteRedirectLocation());
+        assertEquals("InvalidRedirectLocation", e.getErrorCode());
+        assertEquals(400, e.getHttpStatus());
+        assertEquals("The website redirect location must be at most 2048 bytes.", e.getMessage());
     }
 
     @Test
@@ -2106,5 +2304,17 @@ class S3ServiceTest {
         put.get(10, TimeUnit.SECONDS);
         assertFalse(s3Service.objectExists("prefix-lock", "out/old"));
         assertTrue(s3Service.objectExists("prefix-lock", "out/late"));
+    }
+
+    /**
+     * A write's SSE-C headers ask for a customer-provided key as the write reads them, so the KMS check reads them the
+     * same way: a blank one asks for none, and the write goes under the bucket's default.
+     */
+    @Test
+    void aBlankSseCustomerHeaderAsksForNoCustomerKey() {
+        assertFalse(S3Service.namesCustomerKey("", " ", null));
+        assertNull(S3Service.validateSseCustomerKey("", " ", null));
+        assertTrue(S3Service.namesCustomerKey("AES256", null, null));
+        assertTrue(S3Service.namesCustomerKey(null, null, "md5"));
     }
 }

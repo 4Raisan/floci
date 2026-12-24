@@ -8,7 +8,9 @@ import io.floci.aws.testing.PartitionCleanup;
 import io.quarkus.test.common.http.TestHTTPResource;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.TestProfile;
+import io.restassured.path.json.JsonPath;
 import io.restassured.response.ValidatableResponse;
+import io.restassured.specification.RequestSpecification;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.function.Executable;
@@ -17,6 +19,8 @@ import software.amazon.awssdk.core.SdkBytes;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.cloudformation.CloudFormationClient;
 import software.amazon.awssdk.services.elasticache.ElastiCacheClient;
+import software.amazon.awssdk.services.elasticloadbalancing.ElasticLoadBalancingClient;
+import software.amazon.awssdk.services.elasticloadbalancingv2.ElasticLoadBalancingV2Client;
 import software.amazon.awssdk.services.kms.KmsClient;
 import software.amazon.awssdk.services.kms.model.DataKeyPairSpec;
 import software.amazon.awssdk.services.kms.model.DataKeySpec;
@@ -26,6 +30,7 @@ import software.amazon.awssdk.services.kms.model.KeyMetadata;
 import software.amazon.awssdk.services.kms.model.KeySpec;
 import software.amazon.awssdk.services.kms.model.KeyUsageType;
 import software.amazon.awssdk.services.kms.model.OriginType;
+import software.amazon.awssdk.services.kms.model.Tag;
 import software.amazon.awssdk.services.lambda.LambdaClient;
 import software.amazon.awssdk.services.lambda.model.ResourceNotFoundException;
 import software.amazon.awssdk.services.s3.S3Client;
@@ -42,6 +47,7 @@ import static io.floci.aws.testing.EnforcementFixtures.auth;
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -57,6 +63,7 @@ class NamedRequestConditionKeysIntegrationTest {
 
     private static final String ACCOUNT = "000000000000";
     private static final String ECS = "AmazonEC2ContainerServiceV20141113.";
+    private static final String CLOUD_MAP = "Route53AutoNaming_v20170314.";
 
     @TestHTTPResource("/")
     URI endpoint;
@@ -168,6 +175,67 @@ class NamedRequestConditionKeysIntegrationTest {
     }
 
     /**
+     * A key holding a list, named as a list member is in the plural, is read from each of its values: each of
+     * UpdateFunctionConfiguration's {@code Layers} as {@code lambda:Layer}.
+     */
+    @Test
+    void aLambdaLayerIsReadFromEachOfTheLayersAFunctionIsGiven() {
+        String layer = "arn:aws:lambda:us-east-1:" + ACCOUNT + ":layer:";
+        UserCredentials layers = deniedWhen("lambda:UpdateFunctionConfiguration",
+                "{\"ForAnyValue:StringLike\":{\"lambda:Layer\":\"arn:aws:lambda:*:*:layer:denied-*\"}}");
+        String function = "missing-" + suffix();
+        try (LambdaClient caller = AwsTestClients.create(LambdaClient.builder(), layers.accessKeyId(),
+                layers.secretAccessKey(), Region.US_EAST_1, endpoint)) {
+            denied(() -> caller.updateFunctionConfiguration(r -> r.functionName(function)
+                    .layers(layer + "allowed:1", layer + "denied-one:1")));
+            reached(() -> caller.updateFunctionConfiguration(r -> r.functionName(function)
+                    .layers(layer + "allowed:1")));
+        }
+    }
+
+    /** Each of CreateService's awsvpc {@code subnets} is read as {@code ecs:subnet}. */
+    @Test
+    void anEcsSubnetIsReadFromEachAwsvpcSubnetOfAService() {
+        UserCredentials subnets = deniedWhen("ecs:CreateService",
+                "{\"ForAnyValue:StringEquals\":{\"ecs:subnet\":\"subnet-denied\"}}");
+        String service = "{\"cluster\":\"missing-" + suffix() + "\",\"serviceName\":\"s\",\"networkConfiguration\":"
+                + "{\"awsvpcConfiguration\":{\"subnets\":[\"subnet-allowed\"%s]}}}";
+        json("ecs", ECS + "CreateService", subnets.accessKeyId(), service.formatted(",\"subnet-denied\""))
+                .statusCode(400).body(containsString("AccessDenied"));
+        json("ecs", ECS + "CreateService", subnets.accessKeyId(), service.formatted(""))
+                .body(not(containsString("AccessDenied")));
+    }
+
+    /**
+     * Each of a load balancer's {@code Subnets} and {@code SecurityGroups}, numbered in a Query form, is read as
+     * {@code elasticloadbalancing:Subnet} and {@code elasticloadbalancing:SecurityGroup}.
+     */
+    @Test
+    void aLoadBalancersSubnetsAndSecurityGroupsAreReadFromEachOfThem() {
+        String balancer = "arn:aws:elasticloadbalancing:us-east-1:" + ACCOUNT + ":loadbalancer/app/missing-"
+                + suffix() + "/0123456789abcdef";
+        UserCredentials balancerSubnets = deniedWhen("elasticloadbalancing:SetSubnets",
+                "{\"ForAnyValue:StringEquals\":{\"elasticloadbalancing:Subnet\":\"subnet-denied\"}}");
+        try (ElasticLoadBalancingV2Client caller = AwsTestClients.create(ElasticLoadBalancingV2Client.builder(),
+                balancerSubnets.accessKeyId(), balancerSubnets.secretAccessKey(), Region.US_EAST_1, endpoint)) {
+            denied(() -> caller.setSubnets(r -> r.loadBalancerArn(balancer).subnets("subnet-allowed",
+                    "subnet-denied")));
+            reached(() -> caller.setSubnets(r -> r.loadBalancerArn(balancer).subnets("subnet-allowed")));
+        }
+
+        String classic = "missing-" + suffix();
+        UserCredentials groups = deniedWhen("elasticloadbalancing:ApplySecurityGroupsToLoadBalancer",
+                "{\"ForAnyValue:StringEquals\":{\"elasticloadbalancing:SecurityGroup\":\"sg-denied\"}}");
+        try (ElasticLoadBalancingClient caller = AwsTestClients.create(ElasticLoadBalancingClient.builder(),
+                groups.accessKeyId(), groups.secretAccessKey(), Region.US_EAST_1, endpoint)) {
+            denied(() -> caller.applySecurityGroupsToLoadBalancer(r -> r.loadBalancerName(classic)
+                    .securityGroups("sg-allowed", "sg-denied")));
+            reached(() -> caller.applySecurityGroupsToLoadBalancer(r -> r.loadBalancerName(classic)
+                    .securityGroups("sg-allowed")));
+        }
+    }
+
+    /**
      * A boolean member is read as AWS's JSON deserializers read one: a {@code MultiRegion} of {@code "yes"} is
      * {@code true}, so a deny on {@code kms:MultiRegion} being true refuses it, and one of {@code "no"} is served. A
      * number, which they refuse before the request is authorized, names nothing ({@code EksClusterConditions}).
@@ -215,20 +283,185 @@ class NamedRequestConditionKeysIntegrationTest {
     }
 
     /**
-     * A key holding an ARN takes no name a member also accepts: {@code ecs:cluster} is given a cluster's ARN, and a
-     * request naming the cluster by its name gives it no value, so a condition matching the name matches nothing.
+     * A key holding an ARN whose member takes a name too holds the ARN of the resource the name names:
+     * {@code ecs:cluster} is the cluster's ARN whether a ListServices, whose own resources read nothing from its
+     * cluster, names it by its ARN or by its name, so a condition on the ARN refuses both and one on the name alone
+     * matches neither. A task set's {@code ecs:service} given by its name is the ARN of the service of that name in
+     * the cluster the request names.
      */
     @Test
-    void anArnKeyTakesNoNameItsMemberAlsoAccepts() {
-        String cluster = "denied-" + suffix();
+    void anArnKeyHoldsTheArnOfTheResourceItsMemberNamesByName() {
+        String id = suffix();
+        String cluster = "denied-" + id;
         UserCredentials byArn = deniedWhen("ecs:ListServices",
                 "{\"ArnLike\":{\"ecs:cluster\":\"arn:aws:ecs:*:*:cluster/denied-*\"}}");
         json("ecs", ECS + "ListServices", byArn.accessKeyId(),
                 "{\"cluster\":\"arn:aws:ecs:us-east-1:" + ACCOUNT + ":cluster/" + cluster + "\"}").statusCode(400)
                 .body(containsString("AccessDenied"));
+        json("ecs", ECS + "ListServices", byArn.accessKeyId(), "{\"cluster\":\"" + cluster + "\"}").statusCode(400)
+                .body(containsString("AccessDenied"));
+        json("ecs", ECS + "ListServices", byArn.accessKeyId(), "{\"cluster\":\"allowed-" + id + "\"}")
+                .body(not(containsString("AccessDenied")));
         UserCredentials byName = deniedWhen("ecs:ListServices", "{\"StringLike\":{\"ecs:cluster\":\"denied-*\"}}");
         json("ecs", ECS + "ListServices", byName.accessKeyId(), "{\"cluster\":\"" + cluster + "\"}")
                 .body(not(containsString("AccessDenied")));
+        UserCredentials service = deniedWhen("ecs:CreateTaskSet", "{\"ArnEquals\":{\"ecs:service\":"
+                + "\"arn:aws:ecs:us-east-1:" + ACCOUNT + ":service/" + cluster + "/api\"}}");
+        String taskSet = "{\"cluster\":\"" + cluster + "\",\"service\":\"%s\",\"taskDefinition\":\"web\"}";
+        json("ecs", ECS + "CreateTaskSet", service.accessKeyId(), taskSet.formatted("api")).statusCode(400)
+                .body(containsString("AccessDenied"));
+        json("ecs", ECS + "CreateTaskSet", service.accessKeyId(), taskSet.formatted("other"))
+                .body(not(containsString("AccessDenied")));
+    }
+
+    /**
+     * {@code secretsmanager:SecretId} of a request naming its secret by name is the ARN Secrets Manager holds the
+     * secret under, the characters it adds to the name included, so a condition on that exact ARN refuses a
+     * GetSecretValue naming the secret either way, and serves one naming another secret.
+     */
+    @Test
+    void aSecretNamedByItsNameIsCheckedOnTheArnSecretsManagerHoldsItUnder() {
+        String id = suffix();
+        try (SecretsManagerClient admin = AwsTestClients.create(SecretsManagerClient.builder(), ACCOUNT,
+                Region.US_EAST_1, endpoint)) {
+            List<String> created = new ArrayList<>();
+            try {
+                String held = admin.createSecret(r -> r.name("held-" + id).secretString("s")).arn();
+                created.add(held);
+                created.add(admin.createSecret(r -> r.name("other-" + id).secretString("s")).arn());
+                UserCredentials user = deniedWhen("secretsmanager:GetSecretValue",
+                        "{\"ArnEquals\":{\"secretsmanager:SecretId\":\"" + held + "\"}}");
+                try (SecretsManagerClient caller = AwsTestClients.create(SecretsManagerClient.builder(),
+                        user.accessKeyId(), user.secretAccessKey(), Region.US_EAST_1, endpoint)) {
+                    denied(() -> caller.getSecretValue(r -> r.secretId("held-" + id)));
+                    denied(() -> caller.getSecretValue(r -> r.secretId(held)));
+                    caller.getSecretValue(r -> r.secretId("other-" + id));
+                }
+            } finally {
+                for (String secret : created) {
+                    admin.deleteSecret(r -> r.secretId(secret).forceDeleteWithoutRecovery(true));
+                }
+            }
+        }
+    }
+
+    /**
+     * {@code emr-containers:JobTemplateArn} of a StartJobRun is the ARN of the job template its {@code jobTemplateId}
+     * gives by its ID, so a condition on the ARN EMR on EKS holds the template under refuses a run started from that
+     * template, and serves one started from another.
+     */
+    @Test
+    void aJobRunIsCheckedOnTheArnOfTheTemplateItsIdNames() {
+        String eks = "named-keys-" + suffix();
+        rest(ACCOUNT, "eks").body(("{\"name\":\"%s\",\"roleArn\":\"arn:aws:iam::%s:role/eks-role\","
+                + "\"version\":\"1.29\",\"accessConfig\":{\"authenticationMode\":\"CONFIG_MAP\"}}")
+                .formatted(eks, ACCOUNT))
+                .post("/clusters").then().statusCode(200);
+        cleanup.register(() -> rest(ACCOUNT, "eks").delete("/clusters/" + eks));
+        String cluster = rest(ACCOUNT, "emr-containers").body(("{\"name\":\"%s\",\"clientToken\":\"%s\","
+                + "\"containerProvider\":{\"type\":\"EKS\",\"id\":\"%s\",\"info\":{\"eksInfo\":"
+                + "{\"namespace\":\"spark\"}}}}").formatted(eks, suffix(), eks))
+                .post("/virtualclusters").then().statusCode(200).extract().path("id");
+        cleanup.register(() -> rest(ACCOUNT, "emr-containers").delete("/virtualclusters/" + cluster));
+        String held = jobTemplate();
+        String other = jobTemplate();
+        UserCredentials user = deniedWhen("emr-containers:StartJobRun",
+                "{\"ArnEquals\":{\"emr-containers:JobTemplateArn\":\"" + held + "\"}}");
+        String run = "{\"clientToken\":\"%s\",\"jobTemplateId\":\"%s\"}";
+        String heldId = held.substring(held.lastIndexOf('/') + 1);
+        String otherId = other.substring(other.lastIndexOf('/') + 1);
+
+        rest(user.accessKeyId(), "emr-containers").body(run.formatted(suffix(), heldId))
+                .post("/virtualclusters/" + cluster + "/jobruns").then().statusCode(403)
+                .body(containsString("emr-containers:StartJobRun")).body(containsString("with an explicit deny"));
+        rest(user.accessKeyId(), "emr-containers").body(run.formatted(suffix(), otherId))
+                .post("/virtualclusters/" + cluster + "/jobruns").then().statusCode(200);
+    }
+
+    /**
+     * {@code ecs:namespace} of a request naming the Cloud Map namespace of its Service Connect configuration, or the
+     * one whose services it lists, by its name is the ARN Cloud Map holds that namespace under, so a condition on that
+     * ARN refuses a request naming the namespace either way, and serves one naming another namespace.
+     */
+    @Test
+    void anEcsNamespaceNamedByItsNameIsCheckedOnTheArnCloudMapHoldsItUnder() {
+        String held = "held-" + suffix();
+        String other = "other-" + suffix();
+        String heldArn = cloudMapNamespace(held);
+        cloudMapNamespace(other);
+        UserCredentials listing = deniedWhen("ecs:ListServicesByNamespace",
+                "{\"ArnEquals\":{\"ecs:namespace\":\"" + heldArn + "\"}}");
+        String byNamespace = "{\"namespace\":\"%s\"}";
+        for (String named : List.of(held, heldArn)) {
+            json("ecs", ECS + "ListServicesByNamespace", listing.accessKeyId(), byNamespace.formatted(named))
+                    .statusCode(400).body(containsString("AccessDenied"))
+                    .body(containsString("with an explicit deny"));
+        }
+        json("ecs", ECS + "ListServicesByNamespace", listing.accessKeyId(), byNamespace.formatted(other))
+                .body(not(containsString("AccessDenied")));
+        UserCredentials creating = deniedWhen("ecs:CreateService",
+                "{\"ArnEquals\":{\"ecs:namespace\":\"" + heldArn + "\"}}");
+        String service = "{\"cluster\":\"named-keys-%s\",\"serviceName\":\"api\",\"taskDefinition\":\"web\","
+                + "\"serviceConnectConfiguration\":{\"enabled\":true,\"namespace\":\"%s\"}}";
+        json("ecs", ECS + "CreateService", creating.accessKeyId(), service.formatted(suffix(), held)).statusCode(400)
+                .body(containsString("AccessDenied")).body(containsString("with an explicit deny"));
+        json("ecs", ECS + "CreateService", creating.accessKeyId(), service.formatted(suffix(), other))
+                .body(not(containsString("AccessDenied")));
+    }
+
+    /**
+     * Cloud Map's own requests name a namespace by its ID, which is never looked up as a name: a GetNamespace naming
+     * one namespace's ID is checked on that namespace's ARN even where another namespace has that ID as its name, so a
+     * deny on the ARN refuses it, and serves a GetNamespace naming the other namespace's ID.
+     */
+    @Test
+    void aCloudMapNamespaceNamedByItsIdIsCheckedOnItsOwnArnWhereAnotherHasThatIdAsItsName() {
+        String held = cloudMapNamespace("held-" + suffix());
+        String id = held.substring(held.lastIndexOf('/') + 1);
+        String other = cloudMapNamespace(id);
+        String otherId = other.substring(other.lastIndexOf('/') + 1);
+        UserCredentials user = deniedOn("servicediscovery:GetNamespace", held, null);
+        json("servicediscovery", CLOUD_MAP + "GetNamespace", user.accessKeyId(), "{\"Id\":\"" + id + "\"}")
+                .statusCode(400).body(containsString("AccessDenied")).body(containsString("with an explicit deny"));
+        json("servicediscovery", CLOUD_MAP + "GetNamespace", user.accessKeyId(), "{\"Id\":\"" + otherId + "\"}")
+                .statusCode(200);
+    }
+
+    /** The ARN of a new HTTP namespace of Cloud Map named {@code name}, deleted after the test. */
+    private String cloudMapNamespace(String name) {
+        json("servicediscovery", CLOUD_MAP + "CreateHttpNamespace", ACCOUNT, "{\"Name\":\"" + name + "\"}")
+                .statusCode(200);
+        cleanup.register(() -> {
+            String id = cloudMapNamespaceField(name, "Id");
+            if (id != null) {
+                json("servicediscovery", CLOUD_MAP + "DeleteNamespace", ACCOUNT, "{\"Id\":\"" + id + "\"}");
+            }
+        });
+        return cloudMapNamespaceField(name, "Arn");
+    }
+
+    /** {@code field} of the caller's Cloud Map namespace named {@code name}; null when it has none of that name. */
+    private String cloudMapNamespaceField(String name, String field) {
+        return json("servicediscovery", CLOUD_MAP + "ListNamespaces", ACCOUNT, "{}").statusCode(200).extract()
+                .jsonPath().getString("Namespaces.find { it.Name == '" + name + "' }." + field);
+    }
+
+    /** A job template EMR on EKS holds, by its ARN, deleted after the test. */
+    private String jobTemplate() {
+        ValidatableResponse created = rest(ACCOUNT, "emr-containers").body(("{\"name\":\"named-keys-%s\","
+                + "\"clientToken\":\"%s\",\"jobTemplateData\":{\"executionRoleArn\":\"arn:aws:iam::%s:role/emr-job\","
+                + "\"releaseLabel\":\"emr-7.5.0-latest\",\"jobDriver\":{\"sparkSubmitJobDriver\":"
+                + "{\"entryPoint\":\"s3://bucket/job.py\"}}}}").formatted(suffix(), suffix(), ACCOUNT))
+                .post("/jobtemplates").then().statusCode(200);
+        String id = created.extract().path("id");
+        cleanup.register(() -> rest(ACCOUNT, "emr-containers").delete("/jobtemplates/" + id));
+        return created.extract().path("arn");
+    }
+
+    /** A REST request to {@code service}, signed as {@code accessKeyId}. */
+    private RequestSpecification rest(String accessKeyId, String service) {
+        return given().port(endpoint.getPort()).contentType("application/json")
+                .header("Authorization", auth(accessKeyId, service));
     }
 
     /**
@@ -252,6 +485,115 @@ class NamedRequestConditionKeysIntegrationTest {
         createProject(byVariable, source.formatted("restricted")).statusCode(400)
                 .body(containsString("AccessDenied"));
         servedProject(byVariable, source.formatted("other"));
+    }
+
+    /**
+     * {@code codebuild:environment.privilegedMode} carries no value for a number, as IAM reads no boolean from one, so
+     * CodeBuild refuses the number before it reads it as {@code true}: a {@code Bool} deny on privileged projects is
+     * never passed by {@code "privilegedMode": 1}. Text names a boolean in any case, as IAM reads it, so
+     * {@code "fAlsE"} creates an unprivileged project.
+     */
+    @Test
+    void aCodeBuildPrivilegedModeDenyIsNotPassedByANumber() {
+        UserCredentials user = deniedWhen("codebuild:CreateProject",
+                "{\"Bool\":{\"codebuild:environment.privilegedMode\":\"true\"}}");
+
+        privilegedProject(user, "true").statusCode(400).body(containsString("AccessDenied"));
+        privilegedProject(user, "1").statusCode(400)
+                .body(containsString("SerializationException"))
+                .body(containsString("NUMBER_VALUE can not be converted to a Boolean"));
+        JsonPath created = privilegedProject(user, "\"fAlsE\"").statusCode(200).extract().jsonPath();
+        String name = created.getString("project.name");
+        try {
+            assertFalse(created.getBoolean("project.environment.privilegedMode"));
+        } finally {
+            json("codebuild", "CodeBuild_20161006.DeleteProject", ACCOUNT, "{\"name\":\"" + name + "\"}")
+                    .statusCode(200);
+        }
+    }
+
+    /** A CodeBuild CreateProject request whose environment's {@code privilegedMode} is {@code value}, as JSON. */
+    private ValidatableResponse privilegedProject(UserCredentials user, String value) {
+        return json("codebuild", "CodeBuild_20161006.CreateProject", user.accessKeyId(), ("{\"name\":\"named-keys-%s\","
+                + "\"source\":{\"type\":\"NO_SOURCE\",\"buildspec\":\"version: 0.2\"},"
+                + "\"artifacts\":{\"type\":\"NO_ARTIFACTS\"},\"environment\":{\"type\":\"LINUX_CONTAINER\","
+                + "\"image\":\"aws/codebuild/standard:7.0\",\"computeType\":\"BUILD_GENERAL1_SMALL\","
+                + "\"privilegedMode\":%s},\"serviceRole\":\"arn:aws:iam::%s:role/named-keys\"}")
+                .formatted(suffix(), value, ACCOUNT));
+    }
+
+    /**
+     * A number names no boolean, so IAM gives it no {@code ssm:Overwrite} and Parameter Store refuses it before reading
+     * it, where reading it as true would overwrite past a deny on true. {@code "TRUE"} is true to both.
+     */
+    @Test
+    void aParameterStoreOverwriteDenyIsNotPassedByANumber() {
+        UserCredentials user = deniedWhen("ssm:PutParameter", "{\"Bool\":{\"ssm:Overwrite\":\"true\"}}");
+        String name = "/named-keys/" + suffix();
+        String put = "{\"Name\":\"" + name + "\",\"Type\":\"String\",\"Value\":\"v\",\"Overwrite\":%s}";
+
+        json("ssm", "AmazonSSM.PutParameter", user.accessKeyId(), put.formatted("false")).statusCode(200);
+        cleanup.register(() -> json("ssm", "AmazonSSM.DeleteParameter", ACCOUNT, "{\"Name\":\"" + name + "\"}"));
+        json("ssm", "AmazonSSM.PutParameter", user.accessKeyId(), put.formatted("true")).statusCode(400)
+                .body(containsString("AccessDenied"));
+        json("ssm", "AmazonSSM.PutParameter", user.accessKeyId(), put.formatted("\"TRUE\"")).statusCode(400)
+                .body(containsString("AccessDenied"));
+        json("ssm", "AmazonSSM.PutParameter", user.accessKeyId(), put.formatted("1")).statusCode(400)
+                .body(containsString("SerializationException"))
+                .body(containsString("NUMBER_VALUE can not be converted to a Boolean"));
+        json("ssm", "AmazonSSM.GetParameter", ACCOUNT, "{\"Name\":\"" + name + "\"}").statusCode(200)
+                .body(containsString("\"Version\":1"));
+        json("ssm", "AmazonSSM.PutParameter", ACCOUNT, put.formatted("\"TRUE\"")).statusCode(200)
+                .body(containsString("\"Version\":2"));
+    }
+
+    /**
+     * A number names no boolean, so IAM gives it no {@code secretsmanager:ForceDeleteWithoutRecovery} and Secrets
+     * Manager refuses it before reading it, where reading it as true would delete past a deny on true.
+     */
+    @Test
+    void aSecretsManagerForceDeleteDenyIsNotPassedByANumber() {
+        UserCredentials user = deniedWhen("secretsmanager:DeleteSecret",
+                "{\"Bool\":{\"secretsmanager:ForceDeleteWithoutRecovery\":\"true\"}}");
+        String name = "named-keys-" + suffix();
+        String delete = "{\"SecretId\":\"" + name + "\",\"ForceDeleteWithoutRecovery\":%s}";
+        json("secretsmanager", "secretsmanager.CreateSecret", ACCOUNT,
+                "{\"Name\":\"" + name + "\",\"SecretString\":\"s\"}").statusCode(200);
+        cleanup.register(() -> json("secretsmanager", "secretsmanager.DeleteSecret", ACCOUNT,
+                delete.formatted("true")));
+
+        json("secretsmanager", "secretsmanager.DeleteSecret", user.accessKeyId(), delete.formatted("true"))
+                .statusCode(400).body(containsString("AccessDenied"));
+        json("secretsmanager", "secretsmanager.DeleteSecret", user.accessKeyId(), delete.formatted("\"TRUE\""))
+                .statusCode(400).body(containsString("AccessDenied"));
+        json("secretsmanager", "secretsmanager.DeleteSecret", user.accessKeyId(), delete.formatted("1"))
+                .statusCode(400)
+                .body(containsString("SerializationException"))
+                .body(containsString("NUMBER_VALUE can not be converted to a Boolean"));
+        json("secretsmanager", "secretsmanager.DescribeSecret", ACCOUNT, "{\"SecretId\":\"" + name + "\"}")
+                .statusCode(200).body(not(containsString("DeletedDate")));
+        json("secretsmanager", "secretsmanager.DeleteSecret", ACCOUNT, delete.formatted("\"TRUE\""))
+                .statusCode(200);
+        json("secretsmanager", "secretsmanager.DescribeSecret", ACCOUNT, "{\"SecretId\":\"" + name + "\"}")
+                .statusCode(400).body(containsString("ResourceNotFoundException"));
+    }
+
+    /**
+     * A number names no boolean, so IAM gives it no {@code memorydb:TLSEnabled} and MemoryDB refuses it before
+     * reading it, where reading it as true would create a cluster past a deny on true.
+     */
+    @Test
+    void aMemoryDbTlsDenyIsNotPassedByANumber() {
+        UserCredentials user = deniedWhen("memorydb:CreateCluster", "{\"Bool\":{\"memorydb:TLSEnabled\":\"true\"}}");
+        String create = "{\"ClusterName\":\"named-keys-" + suffix() + "\",\"NodeType\":\"db.t4g.small\","
+                + "\"ACLName\":\"open-access\",\"TLSEnabled\":%s}";
+
+        json("memorydb", "AmazonMemoryDB.CreateCluster", user.accessKeyId(), create.formatted("true"))
+                .statusCode(400).body(containsString("AccessDenied"));
+        json("memorydb", "AmazonMemoryDB.CreateCluster", user.accessKeyId(), create.formatted("1"))
+                .statusCode(400)
+                .body(containsString("SerializationException"))
+                .body(containsString("NUMBER_VALUE can not be converted to a Boolean"));
     }
 
     /**
@@ -650,6 +992,42 @@ class NamedRequestConditionKeysIntegrationTest {
     }
 
     /**
+     * A key policy gives {@code aws:ResourceTag/tag-key} no value: the KMS developer guide says it "is supported only
+     * in IAM policies. It isn't supported in key policies", so a key policy denying the caller on the key's tag leaves
+     * the request to its identity policies, while an identity policy denying it on the same tag refuses it.
+     */
+    @Test
+    void aKmsKeyPolicyReadsNoResourceTag() {
+        String name = "named-keys-" + suffix();
+        String authorization = auth(ACCOUNT, "iam");
+        UserCredentials user = EnforcementFixtures.createUser(cleanup, endpoint.getPort(), authorization, name);
+        EnforcementFixtures.putUserPolicy(endpoint.getPort(), authorization, name, "named-keys", """
+                {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}""");
+        String onTag = "{\"StringEquals\":{\"aws:ResourceTag/team\":\"finance\"}}";
+        UserCredentials identityDenied = deniedWhen("kms:DescribeKey", onTag);
+        String keyPolicy = """
+                {"Version":"2012-10-17","Statement":[{"Effect":"Allow",
+                "Principal":{"AWS":"arn:aws:iam::%s:root"},"Action":"kms:*","Resource":"*"},
+                {"Effect":"Deny","Principal":{"AWS":"arn:aws:iam::%s:user/%s"},"Action":"kms:DescribeKey",
+                "Resource":"*","Condition":%s}]}""".formatted(ACCOUNT, ACCOUNT, name, onTag);
+        List<String> created = new ArrayList<>();
+        try (KmsClient admin = AwsTestClients.create(KmsClient.builder(), ACCOUNT, Region.US_EAST_1, endpoint);
+             KmsClient caller = kms(user);
+             KmsClient identityCaller = kms(identityDenied)) {
+            try {
+                String tagged = admin.createKey(r -> r.policy(keyPolicy)
+                        .tags(Tag.builder().tagKey("team").tagValue("finance").build())).keyMetadata().keyId();
+                created.add(tagged);
+
+                caller.describeKey(r -> r.keyId(tagged));
+                denied(() -> identityCaller.describeKey(r -> r.keyId(tagged)));
+            } finally {
+                scheduleDeletion(admin, created);
+            }
+        }
+    }
+
+    /**
      * A ReEncrypt's parts each read their own side of it: {@code kms:ReEncryptOnSameKey} is whether its destination
      * key, by ID or by alias, is the key its ciphertext was encrypted under, as the KMS developer guide says ("the same
      * one used for the original encryption"); {@code kms:ReEncryptFrom} takes {@code kms:RequestAlias} from its
@@ -796,12 +1174,21 @@ class NamedRequestConditionKeysIntegrationTest {
 
     /** A new user allowed everything, but denied {@code action} under {@code condition}. */
     private UserCredentials deniedWhen(String action, String condition) {
+        return deniedOn(action, "*", condition);
+    }
+
+    /**
+     * A new user allowed everything, but denied {@code action} on {@code resource}, under {@code condition} where one
+     * is given.
+     */
+    private UserCredentials deniedOn(String action, String resource, String condition) {
         String name = "named-keys-" + suffix();
         String authorization = auth(ACCOUNT, "iam");
         UserCredentials user = EnforcementFixtures.createUser(cleanup, endpoint.getPort(), authorization, name);
         EnforcementFixtures.putUserPolicy(endpoint.getPort(), authorization, name, "named-keys", """
                 {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"},
-                {"Effect":"Deny","Action":"%s","Resource":"*","Condition":%s}]}""".formatted(action, condition));
+                {"Effect":"Deny","Action":"%s","Resource":"%s"%s}]}""".formatted(action, resource,
+                condition == null ? "" : ",\"Condition\":" + condition));
         return user;
     }
 
@@ -822,6 +1209,17 @@ class NamedRequestConditionKeysIntegrationTest {
         AwsServiceException error = assertThrows(AwsServiceException.class, call);
         assertTrue(error.awsErrorDetails().errorCode().startsWith("AccessDenied"), error.getMessage());
         assertTrue(error.getMessage().contains("with an explicit deny"), error.getMessage());
+    }
+
+    /** Not refused by the deny: the request reaches the service, which may refuse it for reasons of its own. */
+    private static void reached(Executable call) {
+        try {
+            call.execute();
+        } catch (AwsServiceException e) {
+            assertFalse(e.awsErrorDetails().errorCode().startsWith("AccessDenied"), e.getMessage());
+        } catch (Throwable e) {
+            throw new AssertionError(e);
+        }
     }
 
     private static String suffix() {

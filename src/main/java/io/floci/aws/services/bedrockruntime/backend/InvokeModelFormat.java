@@ -1,6 +1,5 @@
 package io.floci.aws.services.bedrockruntime.backend;
 
-import io.floci.aws.core.common.AwsArnUtils;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -8,9 +7,8 @@ import tools.jackson.databind.node.ObjectNode;
 
 import java.io.OutputStream;
 import java.util.List;
-import java.util.function.Function;
 
-import static io.floci.aws.services.bedrockruntime.backend.InvokeModelBodies.invalid;
+import static io.floci.aws.services.bedrockruntime.backend.BedrockValidationErrors.invalid;
 
 /**
  * The InvokeModel body formats the cli backend answers, each translated to a Converse request for
@@ -25,8 +23,6 @@ enum InvokeModelFormat {
 
     ANTHROPIC_MESSAGES,
     OPENAI_CHAT_COMPLETIONS;
-
-    private static final String APPLICATION_PROFILE_PREFIX = "application-inference-profile/";
 
     /**
      * Parses an InvokeModel body without copying it.
@@ -48,20 +44,17 @@ enum InvokeModelFormat {
     }
 
     /**
-     * The format InvokeModel takes for {@code modelId}. An application inference profile ARN is
-     * resolved to the model it copies from through {@code applicationProfileModels}, which returns
-     * that profile's model ARNs or throws the control plane's error (404 for an unknown profile).
+     * The format InvokeModel takes for {@code modelId}. For an application inference profile ARN,
+     * {@code profileModelIds} holds the ids of the models the profile copies from, and the first one
+     * decides; it is {@code null} for any other model ID.
      *
      * @throws io.floci.aws.core.common.AwsException a 400 {@code ValidationException} for a model of
      *         any other family
      */
-    static InvokeModelFormat select(String modelId, Function<String, List<String>> applicationProfileModels) {
+    static InvokeModelFormat select(String modelId, List<String> profileModelIds) {
         String model = modelId;
-        boolean profile = AwsArnUtils.resourceIfArnFor(modelId, "bedrock")
-                .filter(resource -> resource.startsWith(APPLICATION_PROFILE_PREFIX)).isPresent();
-        if (profile) {
-            List<String> models = applicationProfileModels.apply(modelId);
-            model = models.isEmpty() ? "" : models.get(0);
+        if (profileModelIds != null) {
+            model = profileModelIds.isEmpty() ? "" : profileModelIds.get(0);
         }
         if (namesProvider(model, "anthropic")) {
             return ANTHROPIC_MESSAGES;
@@ -97,7 +90,7 @@ enum InvokeModelFormat {
      * The sink that writes the InvokeModelWithResponseStream response for {@code body} to {@code out}:
      * the ConverseStream events of the command's answer as this format's stream events.
      */
-    CliStreamWriter.Sink streamSink(ObjectMapper mapper, String modelId, ObjectNode body, OutputStream out,
+    InvokeModelStreamSink streamSink(ObjectMapper mapper, String modelId, ObjectNode body, OutputStream out,
             long startNanos) {
         return switch (this) {
             case ANTHROPIC_MESSAGES -> new AnthropicMessagesStream(mapper, out, modelId, startNanos);

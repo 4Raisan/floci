@@ -6,6 +6,7 @@ import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
+import io.floci.aws.services.dynamodb.backend.DynamoDbTableAccess;
 import io.floci.aws.services.dynamodb.model.AttributeDefinition;
 import io.floci.aws.services.dynamodb.model.KeySchemaElement;
 import io.floci.aws.services.dynamodb.model.TableDefinition;
@@ -16,18 +17,27 @@ import org.junit.jupiter.api.Test;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import static io.floci.aws.services.dynamodb.DynamoDbResourcePolicyFixture.policyOn;
+import static io.floci.aws.services.dynamodb.DynamoDbResourcePolicyFixture.request;
 import static org.awaitility.Awaitility.await;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.oneOf;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
@@ -44,7 +54,7 @@ class DynamoDbTableStateWindowTest {
     private static final long WINDOW_MS = 60_000;
 
     private final ObjectMapper mapper = JacksonConfig.jsonMapper();
-    private ManualTimer timer;
+    private ManualWindowTimer timer;
     private DynamoDbService service;
     private NativeDynamoDbJsonHandler handler;
     private NativeDynamoDbStreamsJsonHandler streamsHandler;
@@ -55,7 +65,7 @@ class DynamoDbTableStateWindowTest {
     }
 
     private void useWindows(long creatingMs, long deletingMs, long updatingMs) {
-        timer = new ManualTimer();
+        timer = new ManualWindowTimer();
         useWindows(creatingMs, deletingMs, updatingMs, timer);
     }
 
@@ -429,11 +439,10 @@ class DynamoDbTableStateWindowTest {
     void updateTable_newerWindow_replacesTheHeldToken() {
         useWindows(0, 0, WINDOW_MS);
         call("CreateTable", createRequest("Tbl", ""));
-        String update = "{\"TableName\": \"Tbl\", \"ProvisionedThroughput\": "
-                + "{\"ReadCapacityUnits\": %d, \"WriteCapacityUnits\": 6}}";
-        call("UpdateTable", update.formatted(6));
+        call("UpdateTable", "{\"TableName\": \"Tbl\", \"StreamSpecification\": "
+                + "{\"StreamEnabled\": true, \"StreamViewType\": \"NEW_IMAGE\"}}");
         Object first = service.pendingWindowToken("Tbl", REGION);
-        call("UpdateTable", update.formatted(7));
+        call("UpdateTable", "{\"TableName\": \"Tbl\", \"TableClass\": \"STANDARD_INFREQUENT_ACCESS\"}");
         Object second = service.pendingWindowToken("Tbl", REGION);
 
         assertNotNull(first);
@@ -445,6 +454,404 @@ class DynamoDbTableStateWindowTest {
         assertThat(statusOf("Tbl"), is("UPDATING"));
         timer.endWindows();
         assertThat(statusOf("Tbl"), is("ACTIVE"));
+    }
+
+    private static String throughputUpdate(long read, long write) {
+        return "{\"TableName\": \"Tbl\", \"ProvisionedThroughput\": {\"ReadCapacityUnits\": " + read
+                + ", \"WriteCapacityUnits\": " + write + "}}";
+    }
+
+    private JsonNode described() {
+        return call("DescribeTable", named("Tbl")).path("Table");
+    }
+
+    private void assertShows(JsonNode table, long read, long write, long warmRead, long warmWrite) {
+        assertThat(table.path("ProvisionedThroughput").path("ReadCapacityUnits").asLong(), is(read));
+        assertThat(table.path("ProvisionedThroughput").path("WriteCapacityUnits").asLong(), is(write));
+        assertThat(table.path("WarmThroughput").path("ReadUnitsPerSecond").asLong(), is(warmRead));
+        assertThat(table.path("WarmThroughput").path("WriteUnitsPerSecond").asLong(), is(warmWrite));
+    }
+
+    private void assertIopsRefused(String request, String message) {
+        AwsException e = refused("UpdateTable", request);
+        assertThat(e.getErrorCode(), is("ResourceInUseException"));
+        assertThat(e.getMessage(), is("Attempt to change a resource which is still in use: " + message
+                + " Table: Tbl"));
+    }
+
+    @Test
+    void updateTable_updatingWindow_showsTheOldCapacityUntilTheWindowEnds() {
+        useWindows(0, 0, WINDOW_MS);
+        call("CreateTable", createRequest("Tbl", ""));
+
+        assertShows(call("UpdateTable", throughputUpdate(6, 7)).path("TableDescription"), 5, 5, 5, 5);
+        assertShows(described(), 5, 5, 5, 5);
+        timer.endWindows();
+        assertShows(described(), 6, 7, 6, 7);
+    }
+
+    @Test
+    void updateTable_updatingWindow_keepsTheWarmThroughputOnADecrease() {
+        useWindows(0, 0, WINDOW_MS);
+        call("CreateTable", createRequest("Tbl", ""));
+
+        call("UpdateTable", throughputUpdate(1, 1));
+        timer.endWindows();
+
+        assertShows(described(), 1, 1, 5, 5);
+    }
+
+    @Test
+    void updateTable_iopsUpdating_refusesThroughputBillingStreamAndClassChanges() {
+        useWindows(0, 0, WINDOW_MS);
+        call("CreateTable", createRequest("Tbl", GSI));
+        call("UpdateTable", throughputUpdate(6, 7));
+
+        assertIopsRefused(throughputUpdate(5, 5), "Table IOPS are currently being updated.");
+        assertIopsRefused("{\"TableName\": \"Tbl\", \"BillingMode\": \"PAY_PER_REQUEST\"}",
+                "Table IOPS are currently being updated.");
+        String streamMessage = "Can't enable or disable stream while table IOPS are being updated.";
+        assertIopsRefused("{\"TableName\": \"Tbl\", \"StreamSpecification\": {\"StreamEnabled\": false}}",
+                streamMessage);
+        assertIopsRefused("{\"TableName\": \"Tbl\", \"StreamSpecification\": "
+                + "{\"StreamEnabled\": true, \"StreamViewType\": \"NEW_IMAGE\"}}", streamMessage);
+        assertIopsRefused("{\"TableName\": \"Tbl\", \"TableClass\": \"STANDARD\"}",
+                "Can't update table class while table IOPS are being updated.");
+        String indexMessage = "Can't create or delete indexes while table IOPS are being updated.";
+        assertIopsRefused("{\"TableName\": \"Tbl\", \"GlobalSecondaryIndexUpdates\": "
+                + "[{\"Delete\": {\"IndexName\": \"byG\"}}]}", indexMessage);
+        assertIopsRefused("""
+                {"TableName": "Tbl",
+                 "AttributeDefinitions": [{"AttributeName": "h", "AttributeType": "S"}],
+                 "GlobalSecondaryIndexUpdates": [{"Create": {"IndexName": "byH",
+                   "KeySchema": [{"AttributeName": "h", "KeyType": "HASH"}],
+                   "Projection": {"ProjectionType": "ALL"},
+                   "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}}}]}
+                """, indexMessage);
+
+        call("UpdateTable", "{\"TableName\": \"Tbl\", \"GlobalSecondaryIndexUpdates\": [{\"Update\": "
+                + "{\"IndexName\": \"byG\", \"ProvisionedThroughput\": "
+                + "{\"ReadCapacityUnits\": 6, \"WriteCapacityUnits\": 6}}}]}");
+        call("UpdateTable", "{\"TableName\": \"Tbl\", \"DeletionProtectionEnabled\": true}");
+
+        timer.endWindows();
+        call("UpdateTable", throughputUpdate(8, 8));
+    }
+
+    @Test
+    void updateTable_billingSwitchToOnDemand_waitsForTheWarmThroughputRaise() {
+        useWindows(0, 0, WINDOW_MS);
+        call("CreateTable", createRequest("Tbl", ""));
+
+        JsonNode answer = call("UpdateTable", "{\"TableName\": \"Tbl\", \"BillingMode\": \"PAY_PER_REQUEST\"}")
+                .path("TableDescription");
+        assertThat(answer.path("BillingModeSummary").path("BillingMode").asText(), is("PAY_PER_REQUEST"));
+        assertShows(described(), 0, 0, 5, 5);
+        assertIopsRefused("{\"TableName\": \"Tbl\", \"StreamSpecification\": {\"StreamEnabled\": false}}",
+                "Can't enable or disable stream while table IOPS are being updated.");
+
+        timer.endWindows();
+        assertShows(described(), 0, 0, 12000, 4000);
+    }
+
+    @Test
+    void updateTable_billingSwitchToProvisioned_showsTheNewCapacityAtOnce() {
+        useWindows(0, 0, WINDOW_MS);
+        call("CreateTable", """
+                {"TableName": "Tbl", "BillingMode": "PAY_PER_REQUEST",
+                 "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                 "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]}
+                """);
+
+        assertShows(call("UpdateTable", "{\"TableName\": \"Tbl\", \"BillingMode\": \"PROVISIONED\", "
+                + "\"ProvisionedThroughput\": {\"ReadCapacityUnits\": 3, \"WriteCapacityUnits\": 4}}")
+                .path("TableDescription"), 3, 4, 12000, 4000);
+        assertIopsRefused(throughputUpdate(5, 5), "Table IOPS are currently being updated.");
+
+        timer.endWindows();
+        assertShows(described(), 3, 4, 12000, 4000);
+        call("UpdateTable", throughputUpdate(5, 5));
+    }
+
+    @Test
+    void restart_appliesThePendingThroughputOfAStoredTable() {
+        RegionResolver resolver = new RegionResolver(REGION, "000000000000");
+        AccountAwareStorageBackend<TableDefinition> tables =
+                new AccountAwareStorageBackend<>(new InMemoryStorage<>(), null, "000000000000");
+        DynamoDbService before = new DynamoDbService(tables, new InMemoryStorage<>(), resolver, null, null,
+                new DynamoDbService.TableStateWindows(0, 0, WINDOW_MS, new ManualWindowTimer()));
+        before.createTable("Tbl", List.of(new KeySchemaElement("pk", "HASH")),
+                List.of(new AttributeDefinition("pk", "S")), 5L, 5L, REGION);
+        TableDefinition stored = before.describeTable("Tbl", REGION);
+        stored.getProvisionedThroughput().setPendingReadCapacityUnits(6L);
+        stored.getProvisionedThroughput().setPendingWriteCapacityUnits(7L);
+        stored.setIopsUpdating(true);
+        stored.setTableStatus("UPDATING");
+        tables.put(REGION + "::Tbl", stored);
+
+        DynamoDbService restarted = new DynamoDbService(tables, new InMemoryStorage<>(), resolver, null, null,
+                DynamoDbService.TableStateWindows.NONE);
+
+        TableDefinition table = restarted.describeTable("Tbl", REGION);
+        assertEquals("ACTIVE", table.getTableStatus());
+        assertEquals(6L, table.getProvisionedThroughput().getReadCapacityUnits());
+        assertEquals(7L, table.getProvisionedThroughput().getWriteCapacityUnits());
+        assertEquals(6L, table.getWarmReadUnitsPerSecond());
+        assertThat(table.isIopsUpdating(), is(false));
+    }
+
+    @Test
+    void updateTable_iopsUpdating_countsThePendingIncreaseAgainstTheAccountQuota() {
+        useWindows(0, 0, WINDOW_MS);
+        for (String name : List.of("Aaa", "Bbb", "Ccc")) {
+            call("CreateTable", createRequest(name, ""));
+        }
+        call("UpdateTable", "{\"TableName\": \"Aaa\", \"ProvisionedThroughput\": "
+                + "{\"ReadCapacityUnits\": 40000, \"WriteCapacityUnits\": 5}}");
+
+        AwsException e = refused("UpdateTable", "{\"TableName\": \"Bbb\", \"ProvisionedThroughput\": "
+                + "{\"ReadCapacityUnits\": 40000, \"WriteCapacityUnits\": 5}}");
+
+        assertThat(e.getErrorCode(), is("LimitExceededException"));
+    }
+
+    @Test
+    void updateTable_iopsUpdating_checksAnIndexIncreaseOnTopOfThePendingTableIncrease() {
+        useWindows(0, 0, WINDOW_MS);
+        call("CreateTable", createRequest("Aaa", GSI));
+        call("CreateTable", createRequest("Bbb", ""));
+        call("UpdateTable", "{\"TableName\": \"Bbb\", \"ProvisionedThroughput\": "
+                + "{\"ReadCapacityUnits\": 39990, \"WriteCapacityUnits\": 5}}");
+        call("UpdateTable", "{\"TableName\": \"Aaa\", \"ProvisionedThroughput\": "
+                + "{\"ReadCapacityUnits\": 40000, \"WriteCapacityUnits\": 5}}");
+        String indexUpdate = "{\"TableName\": \"Aaa\", \"GlobalSecondaryIndexUpdates\": [{\"Update\": "
+                + "{\"IndexName\": \"byG\", \"ProvisionedThroughput\": "
+                + "{\"ReadCapacityUnits\": %d, \"WriteCapacityUnits\": 5}}}]}";
+
+        call("UpdateTable", indexUpdate.formatted(10));
+        AwsException e = refused("UpdateTable", indexUpdate.formatted(11));
+
+        assertThat(e.getErrorCode(), is("LimitExceededException"));
+    }
+
+    @Test
+    void updateTable_iopsUpdating_refusesBeforeTheQuotaAndIndexChecksOfAnIndexUpdate() {
+        useWindows(0, 0, WINDOW_MS);
+        call("CreateTable", createRequest("Tbl", GSI));
+        call("UpdateTable", throughputUpdate(6, 7));
+
+        assertIopsRefused("""
+                {"TableName": "Tbl", "ProvisionedThroughput": {"ReadCapacityUnits": 1000000, "WriteCapacityUnits": 1},
+                 "GlobalSecondaryIndexUpdates": [{"Update": {"IndexName": "nope",
+                   "ProvisionedThroughput": {"ReadCapacityUnits": 1000000, "WriteCapacityUnits": 1}}}]}
+                """, "Table IOPS are currently being updated.");
+    }
+
+    @Test
+    void updateTable_iopsUpdating_leavesInternalCallersAlone() {
+        useWindows(0, 0, WINDOW_MS);
+        call("CreateTable", createRequest("Tbl", ""));
+        call("UpdateTable", throughputUpdate(6, 7));
+
+        new NativeDynamoDbTableService(service, new DynamoDbStreamService(mapper, new InMemoryStorage<>()), null)
+                .updateThroughput("Tbl", new DynamoDbTableAccess.ThroughputChange(new DynamoDbTableAccess.ThroughputSpec(
+                        new DynamoDbTableAccess.CapacityUnits(8, 9), null), Map.of()), REGION);
+
+        assertShows(described(), 8, 9, 8, 9);
+        timer.endWindows();
+        assertShows(described(), 8, 9, 8, 9);
+        call("UpdateTable", throughputUpdate(10, 10));
+    }
+
+    @Test
+    void updateTable_provisionedModeOnATableStoredWithoutOne_isNoChange() {
+        useWindows(0, 0, WINDOW_MS);
+        call("CreateTable", createRequest("Tbl", ""));
+        service.describeTable("Tbl", REGION).setBillingMode(null);
+
+        // The API handler refuses this switch without throughput, so call the service.
+        service.updateTable("Tbl", null, null, List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
+                "PROVISIONED", REGION, true);
+
+        assertThat(service.describeTable("Tbl", REGION).isIopsUpdating(), is(false));
+        call("UpdateTable", throughputUpdate(6, 7));
+    }
+
+    @Test
+    void updateTable_onATableStoredWithoutWarmThroughput_keepsItsOldWarmThroughputUntilTheWindowEnds() {
+        useWindows(0, 0, WINDOW_MS);
+        call("CreateTable", createRequest("Tbl", ""));
+        TableDefinition stored = service.describeTable("Tbl", REGION);
+        stored.setWarmReadUnitsPerSecond(0);
+        stored.setWarmWriteUnitsPerSecond(0);
+
+        call("UpdateTable", "{\"TableName\": \"Tbl\", \"BillingMode\": \"PAY_PER_REQUEST\"}");
+
+        assertShows(described(), 0, 0, 5, 5);
+        timer.endWindows();
+        assertShows(described(), 0, 0, 12000, 4000);
+    }
+
+    @Test
+    void updateTable_failingAfterItStoredTheThroughput_stillStartsItsWindow() {
+        AtomicInteger putsBeforeFailure = new AtomicInteger(-1);
+        InMemoryStorage<String, TableDefinition> tables = new InMemoryStorage<>() {
+            @Override
+            public synchronized void put(String key, TableDefinition table) {
+                if (putsBeforeFailure.getAndDecrement() == 0) {
+                    throw new IllegalStateException("write failed");
+                }
+                super.put(key, table);
+            }
+        };
+        timer = new ManualWindowTimer();
+        DynamoDbStreamService streams = new DynamoDbStreamService(mapper, new InMemoryStorage<>());
+        service = new DynamoDbService(tables, new InMemoryStorage<>(), new RegionResolver(REGION, "000000000000"),
+                streams, null, new DynamoDbService.TableStateWindows(0, 0, WINDOW_MS, timer));
+        handler = new NativeDynamoDbJsonHandler(service, streams, null, mapper);
+        call("CreateTable", createRequest("Tbl", ""));
+        putsBeforeFailure.set(1);
+
+        assertThrows(IllegalStateException.class, () -> handle("UpdateTable", throughputUpdate(6, 7)));
+
+        assertThat(timer.delays(), is(List.of(WINDOW_MS)));
+        assertThat(statusOf("Tbl"), is("UPDATING"));
+        timer.endWindows();
+        assertThat(statusOf("Tbl"), is("ACTIVE"));
+        assertShows(described(), 6, 7, 6, 7);
+        call("UpdateTable", throughputUpdate(8, 8));
+    }
+
+    @Test
+    void updateTable_windowsOfZero_applyThroughputAtOnceAndAcceptTheNextChange() {
+        useWindows(0, 0, 0);
+        call("CreateTable", createRequest("Tbl", ""));
+
+        assertShows(call("UpdateTable", throughputUpdate(6, 7)).path("TableDescription"), 6, 7, 6, 7);
+        call("UpdateTable", throughputUpdate(8, 9));
+        assertShows(described(), 8, 9, 8, 9);
+    }
+
+    private String backupOfSource() {
+        call("CreateTable", createRequest("Source", ""));
+        timer.endWindows();
+        putItem("Source");
+        return call("CreateBackup", "{\"TableName\": \"Source\", \"BackupName\": \"backup\"}")
+                .path("BackupDetails").path("BackupArn").asText();
+    }
+
+    private static String restoreRequest(String target, String backupArn) {
+        return "{\"TargetTableName\": \"" + target + "\", \"BackupArn\": \"" + backupArn + "\"}";
+    }
+
+    private static String deleteBackupRequest(String backupArn) {
+        return "{\"BackupArn\": \"" + backupArn + "\"}";
+    }
+
+    private void assertRefused(String action, String request, String code, String message) {
+        AwsException e = refused(action, request);
+        assertEquals(code, e.getErrorCode());
+        assertEquals(message, e.getMessage());
+    }
+
+    @Test
+    void restoreTableFromBackup_creatingWindow_keepsTheTableCreatingWithItsRestoreSummary() {
+        useWindows(WINDOW_MS, 0, 0);
+        String backupArn = backupOfSource();
+
+        JsonNode answer = call("RestoreTableFromBackup", restoreRequest("Restored", backupArn))
+                .path("TableDescription");
+        JsonNode described = call("DescribeTable", named("Restored")).path("Table");
+
+        for (JsonNode table : List.of(answer, described)) {
+            assertThat(table.path("TableStatus").asText(), is("CREATING"));
+            assertThat(table.path("RestoreSummary").path("SourceBackupArn").asText(), is(backupArn));
+            assertThat(table.path("RestoreSummary").path("RestoreInProgress").asBoolean(), is(true));
+        }
+        timer.endWindows();
+        JsonNode active = call("DescribeTable", named("Restored")).path("Table");
+        assertThat(active.path("TableStatus").asText(), is("ACTIVE"));
+        assertThat(active.has("RestoreSummary"), is(false));
+        assertThat(call("Scan", named("Restored")).path("Count").asInt(), is(1));
+        call("DeleteBackup", deleteBackupRequest(backupArn));
+    }
+
+    @Test
+    void restoreTableFromBackup_creatingWindow_refusesTheBackupAndTheTableUntilItEnds() {
+        useWindows(WINDOW_MS, 0, 0);
+        String backupArn = backupOfSource();
+        call("RestoreTableFromBackup", restoreRequest("Restored", backupArn));
+
+        assertRefused("RestoreTableFromBackup", restoreRequest("Restored", backupArn), "TableInUseException",
+                "Table: Restored is already being restored from backup: " + backupArn);
+        assertRefused("RestoreTableFromBackup", restoreRequest("Source", backupArn), "TableAlreadyExistsException",
+                "Table already exists: Source");
+        assertRefused("RestoreTableFromBackup", restoreRequest("Other", backupArn), "BackupInUseException",
+                "Backup is being used to restore another table: " + backupArn);
+        assertRefused("DeleteBackup", deleteBackupRequest(backupArn), "BackupInUseException",
+                "Backup is being used to restore table: " + backupArn);
+        assertRefused("DeleteTable", named("Restored"), "ResourceInUseException",
+                "Attempt to change a resource which is still in use: Table: Restored is being used.");
+        assertRefused("CreateBackup", "{\"TableName\": \"Restored\", \"BackupName\": \"backup\"}",
+                "TableNotFoundException", "Table not found: Restored");
+
+        timer.endWindows();
+        call("RestoreTableFromBackup", restoreRequest("Other", backupArn));
+        call("DeleteTable", named("Restored"));
+    }
+
+    @Test
+    void restoreTableFromBackup_concurrentRestoresAndDeletes_letsOneUseTheBackup() throws Exception {
+        for (int round = 0; round < 50; round++) {
+            useWindows(WINDOW_MS, 0, 0);
+            String backupArn = backupOfSource();
+            CountDownLatch startGate = new CountDownLatch(1);
+            List<Future<Boolean>> answers = new ArrayList<>();
+            try (ExecutorService pool = Executors.newFixedThreadPool(8)) {
+                for (int i = 0; i < 4; i++) {
+                    String restore = restoreRequest("Restored" + i, backupArn);
+                    answers.add(pool.submit(() -> succeeds(startGate, "RestoreTableFromBackup", restore)));
+                    answers.add(pool.submit(() -> succeeds(startGate, "DeleteBackup", deleteBackupRequest(backupArn))));
+                }
+                startGate.countDown();
+            }
+            int succeeded = 0;
+            for (Future<Boolean> answer : answers) {
+                succeeded += answer.get() ? 1 : 0;
+            }
+            assertEquals(1, succeeded);
+        }
+    }
+
+    private boolean succeeds(CountDownLatch startGate, String action, String request) throws Exception {
+        startGate.await();
+        try {
+            call(action, request);
+            return true;
+        } catch (AwsException e) {
+            assertThat(e.getErrorCode(), is(oneOf("BackupInUseException", "BackupNotFoundException")));
+            return false;
+        }
+    }
+
+    @Test
+    void restoreTableToPointInTime_creatingWindow_refusesASecondRestoreToTheTable() {
+        useWindows(WINDOW_MS, 0, 0);
+        backupOfSource();
+        call("UpdateContinuousBackups", "{\"TableName\": \"Source\", "
+                + "\"PointInTimeRecoverySpecification\": {\"PointInTimeRecoveryEnabled\": true}}");
+        String restore = "{\"SourceTableName\": \"Source\", \"TargetTableName\": \"%s\", "
+                + "\"UseLatestRestorableTime\": true}";
+
+        JsonNode answer = call("RestoreTableToPointInTime", restore.formatted("Restored")).path("TableDescription");
+
+        assertThat(answer.path("RestoreSummary").has("SourceBackupArn"), is(false));
+        assertRefused("RestoreTableToPointInTime", restore.formatted("Restored"), "TableInUseException",
+                "Table is in the process of being created: Restored");
+        call("RestoreTableToPointInTime", restore.formatted("Other"));
+        timer.endWindows();
+        assertThat(statusOf("Restored"), is("ACTIVE"));
+        assertThat(statusOf("Other"), is("ACTIVE"));
     }
 
     @Test
@@ -521,7 +928,7 @@ class DynamoDbTableStateWindowTest {
         AccountAwareStorageBackend<TableDefinition> tables =
                 new AccountAwareStorageBackend<>(new InMemoryStorage<>(), null, "000000000000");
         DynamoDbService before = new DynamoDbService(tables, new InMemoryStorage<>(), resolver, null, null,
-                new DynamoDbService.TableStateWindows(0, WINDOW_MS, WINDOW_MS, new ManualTimer()));
+                new DynamoDbService.TableStateWindows(0, WINDOW_MS, WINDOW_MS, new ManualWindowTimer()));
         for (String name : List.of("Updating", "Deleting")) {
             before.createTable(name, List.of(new KeySchemaElement("pk", "HASH")),
                     List.of(new AttributeDefinition("pk", "S")), 5L, 5L, REGION);
@@ -601,7 +1008,7 @@ class DynamoDbTableStateWindowTest {
         DynamoDbStreamService streams = new DynamoDbStreamService(mapper, new InMemoryStorage<>());
         DynamoDbService recording = new DynamoDbService(tables, new InMemoryStorage<>(),
                 new RegionResolver(REGION, "000000000000"), streams, null,
-                new DynamoDbService.TableStateWindows(WINDOW_MS, 0, 0, new ManualTimer()));
+                new DynamoDbService.TableStateWindows(WINDOW_MS, 0, 0, new ManualWindowTimer()));
 
         new NativeDynamoDbJsonHandler(recording, streams, null, mapper)
                 .handle("CreateTable", json(createRequest("Tbl", "")), REGION);
@@ -611,7 +1018,7 @@ class DynamoDbTableStateWindowTest {
 
     @Test
     void deleteTable_deletingWindow_keepsTheNameUntilAFailedRemovalIsFinished() throws Exception {
-        ManualTimer failingTimer = new ManualTimer();
+        ManualWindowTimer failingTimer = new ManualWindowTimer();
         AtomicBoolean failNext = new AtomicBoolean(true);
         InMemoryStorage<String, Map<String, JsonNode>> items = new InMemoryStorage<>() {
             @Override
@@ -677,7 +1084,7 @@ class DynamoDbTableStateWindowTest {
                 new DynamoDbStreamService.Settings(2, null, false, false), Clock.systemUTC());
         DynamoDbService sharded = new DynamoDbService(new InMemoryStorage<>(), new InMemoryStorage<>(),
                 new RegionResolver(REGION, "000000000000"), streams, null,
-                new DynamoDbService.TableStateWindows(WINDOW_MS, 0, 0, new ManualTimer()));
+                new DynamoDbService.TableStateWindows(WINDOW_MS, 0, 0, new ManualWindowTimer()));
         JsonNode created = mapper.convertValue(new NativeDynamoDbJsonHandler(sharded, streams, null, mapper)
                 .handle("CreateTable", json(createRequest("Tbl", """
                         , "StreamSpecification": {"StreamEnabled": true, "StreamViewType": "KEYS_ONLY"}
@@ -734,7 +1141,7 @@ class DynamoDbTableStateWindowTest {
         DynamoDbStreamService streams = new DynamoDbStreamService(mapper, new InMemoryStorage<>());
         DynamoDbService wiped = new DynamoDbService(tables, new InMemoryStorage<>(),
                 new RegionResolver(REGION, "000000000000"), streams, null,
-                new DynamoDbService.TableStateWindows(WINDOW_MS, 0, 0, new ManualTimer()));
+                new DynamoDbService.TableStateWindows(WINDOW_MS, 0, 0, new ManualWindowTimer()));
         NativeDynamoDbJsonHandler wipedHandler = new NativeDynamoDbJsonHandler(wiped, streams, null, mapper);
         wipedHandler.handle("CreateTable", json(createRequest("Tbl", "")), REGION);
         wiped.suspendTableStateWindows();
@@ -748,36 +1155,82 @@ class DynamoDbTableStateWindowTest {
         assertThat(wiped.pendingWindowCount(), is(1));
     }
 
-    private static final class ManualTimer implements DynamoDbService.WindowTimer {
-        private final List<Long> delays = new ArrayList<>();
-        private final List<Runnable> tasks = new ArrayList<>();
+    private static final String STREAM_SPEC =
+            ", \"StreamSpecification\": {\"StreamEnabled\": true, \"StreamViewType\": \"KEYS_ONLY\"}";
+    private static final String INVALID_JSON =
+            "One or more parameter values were invalid: Invalid policy document: This policy contains invalid Json";
 
-        @Override
-        public synchronized void schedule(long delayMs, Runnable task) {
-            delays.add(delayMs);
-            tasks.add(task);
-        }
+    private static String policyDocument(String action, String resource) {
+        return policyOn(resource, "\"000000000000\"", "\"" + action + "\"", null);
+    }
 
-        synchronized List<Long> delays() {
-            return new ArrayList<>(delays);
-        }
+    private void assertRefused(String action, ObjectNode request, String code, String message) {
+        assertRefused(action, request.toString(), code, message);
+    }
 
-        void endWindow(int index) {
-            Runnable task;
-            synchronized (this) {
-                task = tasks.get(index);
-            }
-            task.run();
-        }
+    @Test
+    void createTable_creatingWindow_refusesPolicyChangesAfterThePolicyChecks() {
+        useWindows(WINDOW_MS, 0, 0);
+        JsonNode tbl = call("CreateTable", createRequest("Tbl", STREAM_SPEC)).path("TableDescription");
+        String tblArn = tbl.path("TableArn").asText();
+        String streamArn = tbl.path("LatestStreamArn").asText();
+        String label = streamArn.substring(streamArn.indexOf("/stream/") + "/stream/".length());
+        JsonNode pol = call("CreateTable", createRequest("Pol", ", \"ResourcePolicy\": "
+                + mapper.writeValueAsString(policyDocument("dynamodb:GetItem",
+                        "arn:aws:dynamodb:us-east-1:000000000000:table/Pol")))).path("TableDescription");
+        String polArn = pol.path("TableArn").asText();
+        String polPolicy = policyDocument("dynamodb:GetItem", polArn);
+        String tablePolicy = policyDocument("dynamodb:GetItem", tblArn);
+        String inUse = "ResourceInUseException";
+        String creatingTbl = "Attempt to change a resource which is still in use: Table is being created: Tbl";
 
-        void endWindows() {
-            List<Runnable> copy;
-            synchronized (this) {
-                copy = new ArrayList<>(tasks);
-            }
-            for (Runnable task : copy) {
-                task.run();
-            }
-        }
+        assertRefused("PutResourcePolicy", request(tblArn, tablePolicy, null), inUse, creatingTbl);
+        assertRefused("PutResourcePolicy", request(tblArn, tablePolicy, "123"), inUse, creatingTbl);
+        assertRefused("DeleteResourcePolicy", request(tblArn, null, null), inUse, creatingTbl);
+        assertRefused("DeleteResourcePolicy", request(tblArn, null, "123"), inUse, creatingTbl);
+        assertRefused("PutResourcePolicy", request(tblArn, "{", null), "ValidationException", INVALID_JSON);
+
+        String creatingPol = "Attempt to change a resource which is still in use: Table is being created: Pol";
+        assertRefused("PutResourcePolicy", request(polArn, polPolicy, null), inUse, creatingPol);
+        assertRefused("DeleteResourcePolicy", request(polArn, null, null), inUse, creatingPol);
+        assertThat(call("GetResourcePolicy", "{\"ResourceArn\": \"" + polArn + "\"}").has("Policy"), is(true));
+
+        String streamPolicy = policyDocument("dynamodb:GetRecords", streamArn);
+        String enabling = "Attempt to change a resource which is still in use: Cannot update/delete policy while Stream: "
+                + label + " is being enabled for Table: Tbl";
+        assertRefused("PutResourcePolicy", request(streamArn, streamPolicy, null), inUse, enabling);
+        assertRefused("DeleteResourcePolicy", request(streamArn, null, null), inUse, enabling);
+
+        String unknownStream = tblArn + "/stream/2020-01-01T00:00:00.000";
+        assertRefused("PutResourcePolicy",
+                request(unknownStream, policyDocument("dynamodb:GetRecords", unknownStream), null),
+                "ResourceNotFoundException",
+                "Requested resource not found: Stream: 2020-01-01T00:00:00.000 not found for Table: Tbl");
+
+        timer.endWindows();
+
+        assertThat(call("PutResourcePolicy", request(tblArn, tablePolicy, null).toString()).has("RevisionId"), is(true));
+        assertThat(call("PutResourcePolicy", request(streamArn, streamPolicy, null).toString()).has("RevisionId"),
+                is(true));
+    }
+
+    @Test
+    void deleteTable_deletingWindow_refusesPolicyChangesAfterThePolicyChecks() {
+        useWindows(0, WINDOW_MS, 0);
+        String arn = call("CreateTable", createRequest("Tbl", "")).path("TableDescription").path("TableArn").asText();
+        String policy = policyDocument("dynamodb:GetItem", arn);
+        String other = policyDocument("dynamodb:PutItem", arn);
+        String revisionId = call("PutResourcePolicy", request(arn, policy, null).toString()).path("RevisionId").asText();
+        call("DeleteTable", named("Tbl"));
+        String inUse = "ResourceInUseException";
+        String deleting = "Attempt to change a resource which is still in use: Table is being deleted: Tbl";
+
+        assertRefused("PutResourcePolicy", request(arn, other, null), inUse, deleting);
+        assertRefused("PutResourcePolicy", request(arn, other, "123"), inUse, deleting);
+        assertRefused("DeleteResourcePolicy", request(arn, null, null), inUse, deleting);
+        assertRefused("DeleteResourcePolicy", request(arn, null, "123"), inUse, deleting);
+        assertRefused("DeleteResourcePolicy", request(arn, null, revisionId), inUse, deleting);
+        assertRefused("PutResourcePolicy", request(arn, "{", null), "ValidationException", INVALID_JSON);
+        assertThat(call("GetResourcePolicy", "{\"ResourceArn\": \"" + arn + "\"}").has("Policy"), is(true));
     }
 }

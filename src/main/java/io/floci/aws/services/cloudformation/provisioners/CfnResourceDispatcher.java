@@ -35,6 +35,9 @@ import java.util.regex.Pattern;
 public class CfnResourceDispatcher {
 
     private static final Logger LOG = Logger.getLogger(CfnResourceDispatcher.class);
+    /** The stack and logical id a resource created with no enclosing stack is provisioned, and named, under. */
+    private static final String STANDALONE_STACK = "cloudcontrol";
+    private static final String STANDALONE_RESOURCE = "resource";
 
     /** The service segment of a stub's {@code Arn} attribute: the mark of a resource nothing was created for. */
     private static final String STUB_ARN_SERVICE = "stub";
@@ -59,6 +62,10 @@ public class CfnResourceDispatcher {
      */
     public boolean isCustomResourceType(String resourceType) {
         return registry.isCustomResourceType(resourceType);
+    }
+
+    public boolean createsInParallel(String resourceType) {
+        return registry.forType(resourceType).map(owner -> owner.createsInParallel(resourceType)).orElse(false);
     }
 
     /** Resolve an attribute using its resource owner's declared type. */
@@ -163,7 +170,10 @@ public class CfnResourceDispatcher {
         resource.setLogicalId(logicalId);
         resource.setResourceType(resourceType);
         resource.setPhysicalId(existingPhysicalId);
-        resource.setAttributes(new HashMap<>(existingAttributes != null ? existingAttributes : Map.of()));
+        if (existingAttributes == null) {
+            existingAttributes = Map.of();
+        }
+        resource.setAttributes(new HashMap<>(existingAttributes));
 
         try {
             CfnResourceProvisioner owner = registry.forType(resourceType).orElse(null);
@@ -174,9 +184,12 @@ public class CfnResourceDispatcher {
                     // then rolls back.
                     throw new AwsException("ValidationError", ignoredPropertiesMessage(resourceType, ignored), 400);
                 }
-                owner.provision(resource, properties,
-                        new ProvisionContext(engine, region, accountId, stackName, existingPhysicalId, progress,
-                                priorProperties, changes, delegatedRoleBoundaryArn, priorEngine));
+                ProvisionContext ctx = new ProvisionContext(engine, region, accountId, stackName, existingPhysicalId,
+                        progress, priorProperties, changes, delegatedRoleBoundaryArn, priorEngine);
+                // Read on every provision, before the provisioner runs, so a missing or malformed table
+                // fails ahead of any side effect, on a create as on an update.
+                boolean engineRecords = CfnReplacementPolicy.engineRecords(resourceType) && ctx.isUpdate();
+                owner.provision(resource, properties, ctx);
                 // A provisioner that migrated a stub without writing its own Arn would leave the
                 // stub's, and the real resource would read as a stub on its next update.
                 String arn = resource.getAttributes().get("Arn");
@@ -185,6 +198,13 @@ public class CfnResourceDispatcher {
                 }
                 // The service is back on, so the real resource has every attribute it declares.
                 resource.getAttributes().remove(CloudFormationTemplateEngine.SERVICE_DISABLED_ATTR);
+                // An engine row of replacement-policy.tsv: the dispatcher records the replacement, with the
+                // attributes from before the update. A type moves to engine only when its provisioner
+                // changed nothing but __Floci keys before its own snapshot; ReplacementCleanup restores
+                // none of those except __FlociUses* and *TagKeys.
+                if (engineRecords) {
+                    ReplacementCleanup.record(resource, ctx, existingAttributes);
+                }
                 if (!ignored.isEmpty()) {
                     // Warn and give a status reason, as for a stub: the resource reports success while
                     // the properties named here had no effect.
@@ -341,10 +361,23 @@ public class CfnResourceDispatcher {
     public StackResource provisionStandalone(String resourceType, JsonNode properties, String region,
                                              String accountId) {
         CloudFormationTemplateEngine engine = CloudFormationTemplateEngine.standalone(accountId, region,
-                "cloudcontrol", objectMapper,
+                STANDALONE_STACK, objectMapper,
                 value -> dynamicReferences.resolveDynamicReferences(value, region, false));
-        return provision("resource", resourceType, properties, engine, region, accountId, "cloudcontrol",
-                null, Map.of(), event -> {}, null, null, null, null, false);
+        StackResource resource = provision(STANDALONE_RESOURCE, resourceType, properties, engine, region, accountId,
+                STANDALONE_STACK, null, Map.of(), event -> {}, null, null, null, null, false);
+        // No stack wraps a Cloud Control create, so it commits here; its attributes are kept for the
+        // DeleteResource that follows, which must delete rather than undo the create.
+        if (resource != null && !"CREATE_FAILED".equals(resource.getStatus())) {
+            CfnRollback.commitCreate(resource);
+        }
+        return resource;
+    }
+
+    /** A name of the form {@link #provisionStandalone} generates for a resource whose properties give it none. */
+    public String generateStandaloneName(String resourceType, JsonNode properties) {
+        String generated = ProvisionContext.generatePhysicalName(STANDALONE_STACK, STANDALONE_RESOURCE, 0, false);
+        return registry.forType(resourceType)
+                .map(owner -> owner.generatedName(resourceType, properties, generated)).orElse(generated);
     }
 
     /**

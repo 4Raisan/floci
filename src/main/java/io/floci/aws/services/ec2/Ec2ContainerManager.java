@@ -19,7 +19,6 @@ import io.floci.aws.core.common.AwsRegions;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.RequestScopes;
 import io.floci.aws.core.common.docker.ContainerBuilder;
-import io.floci.aws.core.common.docker.ContainerDetector;
 import io.floci.aws.core.common.docker.ContainerExec;
 import io.floci.aws.core.common.docker.ContainerExitWatcher;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager;
@@ -28,7 +27,6 @@ import io.floci.aws.core.common.docker.ContainerLogStreamer;
 import io.floci.aws.core.common.docker.ContainerReachableEndpoint;
 import io.floci.aws.core.common.docker.ContainerSpec;
 import io.floci.aws.core.common.docker.ContainerStorageHelper;
-import io.floci.aws.core.common.docker.DockerHostResolver;
 import io.floci.aws.core.common.docker.ImagePullPolicy;
 import io.floci.aws.core.common.docker.PortAllocator;
 import io.floci.aws.core.common.docker.RetryingTarCopier;
@@ -43,6 +41,8 @@ import io.floci.aws.services.ec2.model.InstanceState;
 import io.floci.aws.services.ec2.model.SecurityGroup;
 import io.floci.aws.services.ec2.net.VpcNetworkManager;
 import io.floci.aws.services.ec2.portforward.Ec2PortForwardManager;
+import io.floci.core.docker.ContainerDetector;
+import io.floci.core.docker.DockerHostResolver;
 import io.floci.core.docker.LabelAliases;
 import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -1365,6 +1365,21 @@ public class Ec2ContainerManager {
         return metadataHost(vpcNetwork, dockerHostResolver.resolve());
     }
 
+    /**
+     * The address {@code instance} reaches Floci at, as its IMDS relay dials it ({@link #metadataHost(Instance,
+     * String)}), or the Docker host for an instance without a container.
+     */
+    String flociHostFor(Instance instance) {
+        String containerId = instance.getDockerContainerId();
+        if (containerId == null) {
+            return dockerHostResolver.resolve();
+        }
+        // An instance whose security groups are enforced joined its firewall helper's namespace: the helper holds
+        // the network attachments, as at launch.
+        ProtectedNamespace namespace = protectedNamespace(instance);
+        return metadataHost(instance, namespace != null ? namespace.helperId() : containerId);
+    }
+
     /** Whether the container is attached to {@code network}; false when it can't be inspected. */
     private boolean isOnNetwork(String containerId, String network) {
         try {
@@ -1764,6 +1779,13 @@ public class Ec2ContainerManager {
      * {@code stopped} and {@code stillDeclared} keeps them. Only containers with no surviving
      * record, or whose record is already terminated/shutting-down, are removed.
      *
+     * <p><strong>Routers are left to their own sweep.</strong> The routers of VPC peering
+     * connections and transit gateways carry the EC2 service label too, with no Region and no
+     * instance id. While Docker-backed VPC networking is on, {@code VpcRouters.retainOnly} keeps
+     * the routers of active resources and removes the rest at startup, so a router, as
+     * {@code VpcRouters} labels it, is left alone here; with networking off nothing else removes
+     * it, and it is swept as before.
+     *
      * @param stillDeclared answers whether (region, instanceId) is still a live instance record
      * @return the number of containers removed
      */
@@ -1780,7 +1802,8 @@ public class Ec2ContainerManager {
                     .exec();
             for (Container container : containers) {
                 Map<String, String> labels = container.getLabels() == null ? Map.of() : container.getLabels();
-                if (!ALIASES.consistent(container.getId(), labels) || !ALIASES.matches(labels, LABEL_OWNER, owner)) {
+                if (!ALIASES.consistent(container.getId(), labels) || !ALIASES.matches(labels, LABEL_OWNER, owner)
+                        || sweptByVpcRouters(labels)) {
                     continue;
                 }
                 String instanceId = labels.get(LABEL_RESOURCE_ID);
@@ -1809,6 +1832,22 @@ public class Ec2ContainerManager {
             LOG.infov("Removed {0} orphaned EC2 container(s)", String.valueOf(removed));
         }
         return removed;
+    }
+
+    /**
+     * Whether {@code labels} are those of a router {@code VpcRouters.retainOnly} sweeps at startup:
+     * Docker-backed VPC networking is on, and the router component is paired with its own resource
+     * label naming the container's resource, which an instance's image labels would not carry.
+     */
+    private boolean sweptByVpcRouters(Map<String, String> labels) {
+        if (vpcNetworkManager == null || !vpcNetworkManager.enabled()) {
+            return false;
+        }
+        String component = labels.get(ContainerStorageHelper.COMPONENT_LABEL);
+        String routerLabel = TransitGatewayRouters.COMPONENT.equals(component) ? TransitGatewayRouters.GATEWAY_LABEL
+                : VpcPeeringRouters.COMPONENT.equals(component) ? VpcPeeringRouters.CONNECTION_LABEL : null;
+        String resourceId = labels.get(LABEL_RESOURCE_ID);
+        return routerLabel != null && resourceId != null && resourceId.equals(labels.get(routerLabel));
     }
 
     private void refreshMetadataAddresses(Instance instance, String containerId) {

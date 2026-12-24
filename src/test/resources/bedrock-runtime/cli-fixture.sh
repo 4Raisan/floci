@@ -3,11 +3,73 @@
 # The model ID picks the behavior. $1 is the file where cli-slow writes its child's pid.
 request=$(cat)
 case "$request" in
-  *'"modelId":"cli-text"'* | *'"modelId":"anthropic.cli-text"'* | *'"modelId":"openai.cli-text"'* \
-      | *':application-inference-profile/'*)
+  *'"profileModelIds":['*)
+    # An application inference profile: answers with the model ids Floci sent, comma-separated.
+    ids=$(printf '%s' "$request" | sed -n 's/.*"profileModelIds":\[\([^]]*\)\].*/\1/p' | tr -d '"')
+    echo "{\"contentBlockDelta\":{\"delta\":{\"text\":\"profileModelIds=$ids\"}}}"
+    echo '{"messageStop":{"stopReason":"end_turn"}}'
+    echo '{"metadata":{"usage":{"inputTokens":3,"outputTokens":5}}}'
+    ;;
+  *'"modelId":"cli-text"'* | *'"modelId":"anthropic.cli-text"'* | *'"modelId":"openai.cli-text"'*)
     echo '{"contentBlockDelta":{"delta":{"text":"Hello from the cli backend"}}}'
     echo '{"messageStop":{"stopReason":"end_turn"}}'
     echo '{"metadata":{"usage":{"inputTokens":3,"outputTokens":5}}}'
+    ;;
+  *'"modelId":"cli-guardrail-unaware"'*)
+    # ConverseGuardrailIntegrationTest: refuses guardrailConfig like agent-cli-adapters, answers otherwise.
+    case "$request" in
+      *'"guardrailConfig"'*)
+        echo '{"error":{"kind":"validation","message":"guardrailConfig is not supported by agent-cli-adapters yet."}}'
+        ;;
+      *)
+        echo '{"contentBlockDelta":{"delta":{"text":"Hello from the cli backend"}}}'
+        echo '{"messageStop":{"stopReason":"end_turn"}}'
+        ;;
+    esac
+    ;;
+  *'"modelId":"anthropic.cli-masked"'*'{Codename}'*)
+    # InvokeModelGuardrailIntegrationTest: tells whether the guardrail masked the prompt before it arrived.
+    echo '{"contentBlockDelta":{"delta":{"text":"The prompt arrived masked."}}}'
+    ;;
+  *'"modelId":"anthropic.cli-masked"'*)
+    echo '{"contentBlockDelta":{"delta":{"text":"The prompt arrived unmasked."}}}'
+    ;;
+  *'"modelId":"anthropic.cli-tool-text"'* | *'"modelId":"openai.cli-tool-text"'*)
+    # InvokeModelGuardrailIntegrationTest: text, then a tool call, stopping for the tool.
+    printf '%s\n' '{"contentBlockDelta":{"contentBlockIndex":0,"delta":{"text":"Hello from the cli backend"}}}'
+    printf '%s\n' '{"contentBlockStop":{"contentBlockIndex":0}}'
+    printf '%s\n' '{"contentBlockStart":{"contentBlockIndex":1,"start":{"toolUse":{"toolUseId":"tooluse_fixture_2","name":"get_weather"}}}}'
+    printf '%s\n' '{"contentBlockDelta":{"contentBlockIndex":1,"delta":{"toolUse":{"input":"{\"city\":\"Taipei\"}"}}}}'
+    printf '%s\n' '{"contentBlockStop":{"contentBlockIndex":1}}'
+    printf '%s\n' '{"messageStop":{"stopReason":"tool_use"}}'
+    printf '%s\n' '{"metadata":{"usage":{"inputTokens":7,"outputTokens":4}}}'
+    ;;
+  *'"modelId":"anthropic.cli-timeout"'*)
+    # A timeout reported after the first content, once the stream has started.
+    echo '{"contentBlockDelta":{"delta":{"text":"partial"}}}'
+    echo '{"error":{"kind":"timeout","message":"The model took too long."}}'
+    ;;
+  *'"modelId":"cli-stop-sequence"'* | *'"modelId":"anthropic.cli-stop-sequence"'*)
+    # Stops on a stop sequence and reports it, with fields no request asks for.
+    echo '{"contentBlockDelta":{"delta":{"text":"1 2 3"}}}'
+    echo '{"messageStop":{"stopReason":"stop_sequence","additionalModelResponseFields":{"stop_sequence":"###","usage":{"output_tokens":5,"input_tokens":3},"unrequested":true}}}'
+    echo '{"metadata":{"usage":{"inputTokens":3,"outputTokens":5}}}'
+    ;;
+  *'"modelId":"cli-tool"'*'"toolResult":'*)
+    # The turn after a tool call: keeps the request next to $1 for the test to read, then answers.
+    printf '%s' "$request" > "$(dirname "$1")/tool-result-request.json"
+    printf '%s\n' '{"contentBlockDelta":{"delta":{"text":"It is sunny in Taipei."}}}'
+    printf '%s\n' '{"messageStop":{"stopReason":"end_turn"}}'
+    ;;
+  *'"modelId":"cli-tool"'*)
+    # Calls the get_weather tool, its input split over two fragments.
+    printf '%s\n' '{"messageStart":{"role":"assistant"}}'
+    printf '%s\n' '{"contentBlockStart":{"contentBlockIndex":0,"start":{"toolUse":{"toolUseId":"tooluse_fixture_1","name":"get_weather"}}}}'
+    printf '%s\n' '{"contentBlockDelta":{"contentBlockIndex":0,"delta":{"toolUse":{"input":"{\"city\":"}}}}'
+    printf '%s\n' '{"contentBlockDelta":{"contentBlockIndex":0,"delta":{"toolUse":{"input":"\"Taipei\"}"}}}}'
+    printf '%s\n' '{"contentBlockStop":{"contentBlockIndex":0}}'
+    printf '%s\n' '{"messageStop":{"stopReason":"tool_use"}}'
+    printf '%s\n' '{"metadata":{"usage":{"inputTokens":7,"outputTokens":4}}}'
     ;;
   *'"modelId":"cli-throttled"'* | *'"modelId":"anthropic.cli-throttled"'*)
     echo '{"error":{"kind":"throttling","message":"Usage limit reached"}}'

@@ -276,9 +276,10 @@ class PartitionCrossServiceSmokeIntegrationTest {
         .when().post("/v2/apis").then().statusCode(201).extract().response();
         String apiId = created.jsonPath().getString("apiId");
         cleanup.register(() -> signed(region, "apigateway").when().delete("/v2/apis/" + apiId));
+        // The default endpoint strategy names Floci's own execute-api host, region label included,
+        // so the region (and with it the partition) still reaches the API's data plane.
         String host = URI.create(created.jsonPath().getString("apiEndpoint")).getHost();
-        PartitionMatrix.assertHostIn(partitionCase, host);
-        assertEquals(apiId + ".execute-api." + region + "." + partitionCase.dnsSuffix(), host);
+        assertEquals(apiId + ".execute-api." + region + ".localhost.floci.io", host);
     }
 
     @ParameterizedTest
@@ -1318,7 +1319,9 @@ class PartitionCrossServiceSmokeIntegrationTest {
         PartitionMatrix.assertArnIn(partitionCase, created.jsonPath().getString("arn"));
         String endpoint = signed(region, "aps").when().get("/workspaces/" + workspaceId)
             .then().statusCode(200).extract().jsonPath().getString("workspace.prometheusEndpoint");
-        assertRegionalHostIn(partitionCase, URI.create(endpoint).getHost());
+        // The default endpoint strategy names Floci's own aps-workspaces host, region label included,
+        // so the region (and with it the partition) still reaches the workspace's data plane.
+        assertEquals("aps-workspaces." + region + ".localhost.floci.io", URI.create(endpoint).getHost());
     }
 
     @ParameterizedTest

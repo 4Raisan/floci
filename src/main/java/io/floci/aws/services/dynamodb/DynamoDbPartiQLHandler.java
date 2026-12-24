@@ -2,7 +2,18 @@ package io.floci.aws.services.dynamodb;
 
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.JsonNodes;
-import io.floci.aws.services.dynamodb.DynamoDbPartiQLParser.*;
+import io.floci.aws.services.dynamodb.DynamoDbPartiQLParser.Assign;
+import io.floci.aws.services.dynamodb.DynamoDbPartiQLParser.Cond;
+import io.floci.aws.services.dynamodb.DynamoDbPartiQLParser.Operand;
+import io.floci.aws.services.dynamodb.DynamoDbPartiQLParser.OrderTerm;
+import io.floci.aws.services.dynamodb.DynamoDbPartiQLParser.PVal;
+import io.floci.aws.services.dynamodb.DynamoDbPartiQLParser.Path;
+import io.floci.aws.services.dynamodb.DynamoDbPartiQLParser.Returning;
+import io.floci.aws.services.dynamodb.DynamoDbPartiQLParser.Seg;
+import io.floci.aws.services.dynamodb.DynamoDbPartiQLParser.SetAdd;
+import io.floci.aws.services.dynamodb.DynamoDbPartiQLParser.SetClause;
+import io.floci.aws.services.dynamodb.DynamoDbPartiQLParser.SetDelete;
+import io.floci.aws.services.dynamodb.DynamoDbPartiQLParser.Stmt;
 import io.floci.aws.services.dynamodb.model.ConditionalCheckFailedException;
 import io.floci.aws.services.dynamodb.model.KeySchemaElement;
 import io.floci.aws.services.dynamodb.model.TableDefinition;
@@ -15,8 +26,16 @@ import tools.jackson.databind.node.ObjectNode;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
+import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -45,6 +64,20 @@ class DynamoDbPartiQLHandler {
         };
     }
 
+    static void requireValidNames(Stmt stmt) {
+        String index = switch (stmt) {
+            case Stmt.Select select -> select.index();
+            case Stmt.Insert ignored -> null;
+            case Stmt.Update update -> update.index();
+            case Stmt.Delete delete -> delete.index();
+            case Stmt.Exists exists -> exists.select().index();
+        };
+        if (!DynamoDbTableNames.isValidName(stmt.table())
+                || index != null && !DynamoDbTableNames.isValidName(index)) {
+            throw new AwsException("ValidationException", DynamoDbPartiQLParser.INVALID_TABLE_NAME, 400);
+        }
+    }
+
     // --- SELECT ---
 
     // DynamoDB refuses a read of an index whose key has more than one HASH or RANGE attribute before it
@@ -60,7 +93,8 @@ class DynamoDbPartiQLHandler {
             // The read reports a table name it cannot resolve once the terms pass.
             return;
         }
-        boolean multiAttributeKey = table.filter(found -> found.findGsi(select.index()).isPresent())
+        boolean multiAttributeKey = table
+                .filter(found -> found.findGsi(select.index()).filter(gsi -> !gsi.creating()).isPresent())
                 .map(found -> DynamoDbAccessPath.resolve(found, select.index()).hasMultiAttributeKey())
                 .orElse(false);
         if (multiAttributeKey) {
@@ -795,11 +829,7 @@ class DynamoDbPartiQLHandler {
     }
 
     private String assignExpr(Assign assign, ExprAttrBuilder eav, ExprAttrNameBuilder ean) {
-        String assignment = ean.alias(assign.path()) + " = " + operandExpr(assign.left(), eav, ean);
-        if (assign.op() == null) {
-            return assignment;
-        }
-        return assignment + " " + assign.op() + " " + operandExpr(assign.right(), eav, ean);
+        return ean.alias(assign.path()) + " = " + operandExpr(assign.value(), eav, ean);
     }
 
     private String operandExpr(Operand operand, ExprAttrBuilder eav, ExprAttrNameBuilder ean) {
@@ -808,6 +838,10 @@ class DynamoDbPartiQLHandler {
             case Operand.Attribute attribute -> ean.alias(attribute.path());
             case Operand.ListAppend append -> "list_append(" + operandExpr(append.first(), eav, ean)
                     + ", " + operandExpr(append.second(), eav, ean) + ")";
+            case Operand.IfNotExists missing -> "if_not_exists(" + ean.alias(missing.path())
+                    + ", " + operandExpr(missing.fallback(), eav, ean) + ")";
+            case Operand.Binary binary -> "(" + operandExpr(binary.left(), eav, ean) + " " + binary.op() + " "
+                    + operandExpr(binary.right(), eav, ean) + ")";
         };
     }
 

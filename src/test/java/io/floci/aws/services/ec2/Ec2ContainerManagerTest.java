@@ -36,7 +36,6 @@ import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.dns.EmbeddedDnsServer;
 import io.floci.aws.core.common.docker.ContainerBuilder;
-import io.floci.aws.core.common.docker.ContainerDetector;
 import io.floci.aws.core.common.docker.ContainerExec;
 import io.floci.aws.core.common.docker.ContainerExecStubs;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager;
@@ -44,7 +43,7 @@ import io.floci.aws.core.common.docker.ContainerLiveness;
 import io.floci.aws.core.common.docker.ContainerLogStreamer;
 import io.floci.aws.core.common.docker.ContainerReachableEndpoint;
 import io.floci.aws.core.common.docker.ContainerSpec;
-import io.floci.aws.core.common.docker.DockerHostResolver;
+import io.floci.aws.core.common.docker.ContainerStorageHelper;
 import io.floci.aws.core.common.docker.ImagePullPolicy;
 import io.floci.aws.core.common.docker.LaunchImage;
 import io.floci.aws.core.common.docker.PortAllocator;
@@ -59,6 +58,8 @@ import io.floci.aws.testing.GpuFixtures;
 import io.floci.aws.testing.HelperShellFixture;
 import io.floci.aws.testing.ParallelLocks;
 import io.floci.aws.testing.ThreadStates;
+import io.floci.core.docker.ContainerDetector;
+import io.floci.core.docker.DockerHostResolver;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -2112,12 +2113,13 @@ class Ec2ContainerManagerTest {
         List<ResultCallback<WaitResponse>> exitWatches = stubExitWatches(harness);
         List<Instance> shutDown = new CopyOnWriteArrayList<>();
         harness.manager.setGuestShutdownHandler(shutDown::add);
+        AtomicReference<ContainerLiveness> liveness = stubLiveness(harness);
         RestartContainerCmd restart = mock(RestartContainerCmd.class, RETURNS_SELF);
         when(harness.dockerClient.restartContainerCmd(TEST_CONTAINER_ID)).thenReturn(restart);
         when(restart.exec()).thenAnswer(invocation -> {
-            when(harness.lifecycleManager.probeContainer(TEST_CONTAINER_ID)).thenReturn(ContainerLiveness.NOT_RUNNING);
+            liveness.set(ContainerLiveness.NOT_RUNNING);
             exitWatches.getFirst().onNext(exitStatus(0));
-            when(harness.lifecycleManager.probeContainer(TEST_CONTAINER_ID)).thenReturn(ContainerLiveness.RUNNING);
+            liveness.set(ContainerLiveness.RUNNING);
             return null;
         });
 
@@ -2125,7 +2127,7 @@ class Ec2ContainerManagerTest {
 
         harness.manager.reboot(instance);
         awaitUntil(() -> exitWatches.size() == 2, Duration.ofSeconds(5));
-        when(harness.lifecycleManager.probeContainer(TEST_CONTAINER_ID)).thenReturn(ContainerLiveness.NOT_RUNNING);
+        liveness.set(ContainerLiveness.NOT_RUNNING);
         exitWatches.getLast().onNext(exitStatus(130));
 
         assertEquals(1, shutDown.size(), "only the exit after the reboot is the guest's");
@@ -2216,6 +2218,7 @@ class Ec2ContainerManagerTest {
         List<ResultCallback<WaitResponse>> exitWatches = stubExitWatches(harness);
         List<Instance> shutDown = new CopyOnWriteArrayList<>();
         harness.manager.setGuestShutdownHandler(shutDown::add);
+        AtomicReference<ContainerLiveness> liveness = stubLiveness(harness);
         RestartContainerCmd restart = mock(RestartContainerCmd.class, RETURNS_SELF);
         when(harness.dockerClient.restartContainerCmd(TEST_CONTAINER_ID)).thenReturn(restart);
         CountDownLatch firstRestartMayFinish = new CountDownLatch(1);
@@ -2227,9 +2230,9 @@ class Ec2ContainerManagerTest {
             }
             // The second restart's exit reaches the watch the first reboot re-armed.
             awaitUntil(() -> exitWatches.size() >= 2, Duration.ofSeconds(5));
-            when(harness.lifecycleManager.probeContainer(TEST_CONTAINER_ID)).thenReturn(ContainerLiveness.NOT_RUNNING);
+            liveness.set(ContainerLiveness.NOT_RUNNING);
             exitWatches.getLast().onNext(exitStatus(0));
-            when(harness.lifecycleManager.probeContainer(TEST_CONTAINER_ID)).thenReturn(ContainerLiveness.RUNNING);
+            liveness.set(ContainerLiveness.RUNNING);
             return null;
         });
 
@@ -3478,6 +3481,16 @@ class Ec2ContainerManagerTest {
         return watches;
     }
 
+    /**
+     * Stubs the container's liveness once, before the manager's threads use the mock. Stubbing a mock again while
+     * another thread calls it can attach the answer to that other call, so the test flips the returned value instead.
+     */
+    private static AtomicReference<ContainerLiveness> stubLiveness(LaunchHarness harness) {
+        AtomicReference<ContainerLiveness> liveness = new AtomicReference<>(ContainerLiveness.RUNNING);
+        when(harness.lifecycleManager.probeContainer(TEST_CONTAINER_ID)).thenAnswer(invocation -> liveness.get());
+        return liveness;
+    }
+
     private static Instance launchRunningInstance(LaunchHarness harness, String instanceId,
                                                   List<ResultCallback<WaitResponse>> exitWatches) throws Exception {
         harness.stubSuccessfulExecs(new CountDownLatch(0), new CountDownLatch(0));
@@ -3704,6 +3717,83 @@ class Ec2ContainerManagerTest {
 
         assertEquals(0, removed);
         verify(harness.lifecycleManager, never()).removeIfExistsStrict(anyString());
+    }
+
+    @Test
+    void reconcileOrphanedContainersLeavesTheRoutersToVpcRouters() {
+        // Routers carry the EC2 service label and this Floci's owner, but no Region and no
+        // instance id: a transit gateway's router, removed here at startup, was never set up
+        // again, and the gateway's routes stayed down until it next changed.
+        LaunchHarness harness = reconcileHarness(true, 4680);
+        when(harness.vpcNetworkManager.enabled()).thenReturn(true);
+        stubContainerListing(harness.dockerClient,
+                router("c-tgw-router", TransitGatewayRouters.COMPONENT, TransitGatewayRouters.GATEWAY_LABEL,
+                        "tgw-0123456789abcdef0"),
+                router("c-pcx-router", VpcPeeringRouters.COMPONENT, VpcPeeringRouters.CONNECTION_LABEL,
+                        "pcx-0123456789abcdef0"),
+                labelled("c-orphan", "4680", "us-east-1", "i-orphan"));
+
+        int removed = harness.manager.reconcileOrphanedContainers((region, instanceId) -> false);
+
+        assertEquals(1, removed);
+        verify(harness.lifecycleManager).removeIfExistsStrict("c-orphan");
+        verify(harness.lifecycleManager, never()).removeIfExistsStrict("c-tgw-router");
+        verify(harness.lifecycleManager, never()).removeIfExistsStrict("c-pcx-router");
+    }
+
+    @Test
+    void reconcileOrphanedContainersSweepsTheRoutersWhileVpcNetworkingIsOff() {
+        // With Docker-backed VPC networking off, VpcRouters.retainOnly lists no containers, so a
+        // router a previous run left is removed here as before.
+        LaunchHarness harness = reconcileHarness(true, 4680);
+        when(harness.vpcNetworkManager.enabled()).thenReturn(false);
+        stubContainerListing(harness.dockerClient,
+                router("c-tgw-router", TransitGatewayRouters.COMPONENT, TransitGatewayRouters.GATEWAY_LABEL,
+                        "tgw-0123456789abcdef0"),
+                router("c-pcx-router", VpcPeeringRouters.COMPONENT, VpcPeeringRouters.CONNECTION_LABEL,
+                        "pcx-0123456789abcdef0"));
+
+        int removed = harness.manager.reconcileOrphanedContainers((region, instanceId) -> false);
+
+        assertEquals(2, removed);
+        verify(harness.lifecycleManager).removeIfExistsStrict("c-tgw-router");
+        verify(harness.lifecycleManager).removeIfExistsStrict("c-pcx-router");
+    }
+
+    @Test
+    void reconcileOrphanedContainersSweepsAnInstanceWhoseImageNamesARouterComponent() {
+        // Docker copies an image's labels onto its containers: a component label alone does not
+        // make an orphaned instance a router.
+        LaunchHarness harness = reconcileHarness(true, 4680);
+        when(harness.vpcNetworkManager.enabled()).thenReturn(true);
+        Map<String, String> labels = new HashMap<>(Map.of(
+                Ec2ContainerManager.LABEL_OWNER, "4680",
+                Ec2ContainerManager.LABEL_SERVICE, Ec2ContainerManager.SERVICE_VALUE,
+                Ec2ContainerManager.LABEL_REGION, "us-east-1",
+                Ec2ContainerManager.LABEL_RESOURCE_ID, "i-inherited",
+                ContainerStorageHelper.COMPONENT_LABEL, TransitGatewayRouters.COMPONENT));
+        Container inherited = mock(Container.class);
+        when(inherited.getId()).thenReturn("c-inherited");
+        when(inherited.getLabels()).thenReturn(labels);
+        stubContainerListing(harness.dockerClient, inherited);
+
+        int removed = harness.manager.reconcileOrphanedContainers((region, instanceId) -> false);
+
+        assertEquals(1, removed);
+        verify(harness.lifecycleManager).removeIfExistsStrict("c-inherited");
+    }
+
+    /** A container labelled as {@code VpcRouters} labels a router: owner, service, component, resource, no Region. */
+    private static Container router(String containerId, String component, String resourceLabel, String resourceId) {
+        Container container = mock(Container.class);
+        when(container.getId()).thenReturn(containerId);
+        when(container.getLabels()).thenReturn(Map.of(
+                Ec2ContainerManager.LABEL_OWNER, "4680",
+                Ec2ContainerManager.LABEL_SERVICE, Ec2ContainerManager.SERVICE_VALUE,
+                ContainerStorageHelper.COMPONENT_LABEL, component,
+                resourceLabel, resourceId,
+                Ec2ContainerManager.LABEL_RESOURCE_ID, resourceId));
+        return container;
     }
 
     private static Container withOwners(String containerId, Map<String, String> owners, String instanceId) {
@@ -4343,13 +4433,13 @@ class Ec2ContainerManagerTest {
         EmulatorConfig.Ec2ServiceConfig ec2 = mock(EmulatorConfig.Ec2ServiceConfig.class);
         when(config.services()).thenReturn(services);
         when(services.ec2()).thenReturn(ec2);
-        when(services.dockerNetwork()).thenReturn(Optional.empty());
         when(ec2.sshPortRangeStart()).thenReturn(2200);
         when(ec2.sshPortRangeEnd()).thenReturn(2299);
         when(ec2.imdsPort()).thenReturn(9169);
         when(ec2.instanceResourceLimits()).thenReturn(true);
 
         EmulatorConfig.DockerConfig docker = mock(EmulatorConfig.DockerConfig.class);
+        when(docker.network()).thenReturn(Optional.empty());
         when(docker.logMaxSize()).thenReturn("10m");
         when(docker.logMaxFile()).thenReturn("3");
         when(docker.extraLabels()).thenReturn(List.of());

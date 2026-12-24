@@ -64,6 +64,18 @@ With `floci.tls.enabled`, Floci's own TCP proxy relays every connection to Quark
 the client the proxy accepted the connection from, not the proxy's loopback address. That client comes before an
 address Quarkus's own proxy settings take from forwarding headers.
 
+## Request ID
+
+`requestID` is "the value that identifies the request. The service being called generates this value"
+([CloudTrail record contents](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-event-reference-record-contents.html)):
+the request ID the call was answered with, so that a caller can find the record of a call it made, a failed one
+included. The response carries it in `x-amz-request-id` and `x-amzn-RequestId`, and in its body where the protocol
+has one: a Query response's `RequestId`, an S3 error's `RequestId`. S3's is 16 uppercase letters and digits, as in
+the S3 records of the [S3 User Guide](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cloudtrail-logging-understanding-s3-entries.html)
+(`"requestID": "47B8E8D397DCE7A6"`) and those S3 writes since 2024 (`"requestID": "4XRNRGRFH6RES629"`); the other
+services' a UUID. No AWS page names S3's alphabet: Floci draws from the characters its IDs show, digits and the
+letters but `I`, `L`, `O` and `U`.
+
 ## Caller identity
 
 Each record's `userIdentity` describes the caller as CloudTrail's
@@ -93,6 +105,10 @@ credentials name the IMDS version that delivered them in `sessionContext.ec2Role
 IMDSv2. A long-term key carries no `sessionContext`.
 
 A request IAM enforcement refuses names the same caller in its `errorMessage`.
+
+## Multi-Region trails
+
+`DescribeTrails` with no `trailNameList` returns the trails of the caller's Region and, as shadow trails, the multi-Region trails created in another Region. With `includeShadowTrails` set to false it returns only the trails whose home Region is the caller's, as on AWS, so a walk over every Region sees each trail once. A trail named by ARN is returned whatever the flag. Floci does not replicate organization trails into member accounts, so there are no organization shadow trails.
 
 ## Encryption and CloudWatch Logs settings
 
@@ -136,10 +152,12 @@ named the same way, as AWS's sample events and EventBridge schema for S3's Cloud
   `{"x-amz-version-id": "<that version's>"}`. A retention or legal hold set on a version the request names carries that
   version as `x-amz-version-id`. `responseElements` is `null` for a read, a failed call, and a write that answered none
   of those headers, such as a delete in an unversioned bucket.
-- **Management events**, matched by management event selectors: `ListBuckets`, `CreateBucket`, `DeleteBucket` and
-  the bucket configuration operations the guide lists (versioning, lifecycle, Object Lock, policy, tagging, ACL,
-  CORS, encryption, public access block, ownership controls, logging, notification, replication, website, request
-  payment, accelerate, and the analytics, inventory, metrics and Intelligent-Tiering configurations).
+- **Management events**, matched by management event selectors: `ListBuckets`, `CreateBucket`, `DeleteBucket`,
+  `ListMultipartUploads` (which the guide does not list, but S3 "logs all control plane operations as management
+  events" and records it so) and the bucket configuration operations the guide lists (versioning, lifecycle, Object
+  Lock, policy, tagging, ACL, CORS, encryption, public access block, ownership controls, logging, notification,
+  replication, website, request payment, accelerate, and the analytics, inventory, metrics and Intelligent-Tiering
+  configurations).
   `requestParameters` carries `bucketName`, `Host`, the request's query parameters (a sub-resource with an empty
   value, `"versioning": ""`), an XML configuration body as the guide's `PutBucketAcl` record writes one
   (`"VersioningConfiguration": {"Status": "Suspended", "xmlns": "..."}`, booleans and numbers such as `Days` typed;
@@ -148,12 +166,12 @@ named the same way, as AWS's sample events and EventBridge schema for S3's Cloud
   `x-amz-acl`, `x-amz-object-ownership` and the `x-amz-grant-full-control`, `x-amz-grant-read` and `x-amz-grant-write`
   grants under `accessControlList`, `x-amz-acl` for `PutBucketAcl`, and `x-amz-request-payer` for `GetBucketAcl`,
   `GetBucketCors`, `GetBucketLocation`, `GetBucketLogging`, `GetBucketRequestPayment`, `GetBucketVersioning`,
-  `GetBucketWebsite`, `PutBucketRequestPayment` and `PutBucketTagging`. The record carries the bucket in `resources`
-  (except for `CreateBucket`) and `additionalEventData`, and `responseElements` is `null`.
+  `GetBucketWebsite`, `ListMultipartUploads`, `PutBucketRequestPayment` and `PutBucketTagging`. The record carries the
+  bucket in `resources` (except for `CreateBucket`) and `additionalEventData`, and `responseElements` is `null`.
 
-A request the guide lists no event for, such as `ListMultipartUploads`, is not recorded. Both success and error paths
-emit; an error populates `errorCode` and `errorMessage` (`NoSuchKey`, `NoSuchBucketPolicy`, etc.), and a failure
-whose response carries no error code, such as a failed `HEAD`, is not recorded.
+Another request the guide lists no event for, such as a listing of analytics configurations, is not recorded. Both
+success and error paths emit; an error populates `errorCode` and `errorMessage` (`NoSuchKey`, `NoSuchBucketPolicy`,
+etc.), and a failure whose response carries no error code, such as a failed `HEAD`, is not recorded.
 
 If `floci.services.iam.enforcement-enabled` is set, IAM-deny responses also
 emit records with `errorCode: "AccessDenied"` and an `errorMessage` in the format S3's
@@ -198,7 +216,7 @@ refused.
   `DeleteConflict` as `DeleteConflictException`, with IAM's message. A call IAM enforcement refuses, on its
   policies or because a `GetSessionToken` session without MFA cannot make it, is recorded as
   `errorCode: "AccessDenied"` and `"requestParameters": null`, with the message and the request ID the refusal
-  answered with.
+  answered with, under the call the request names in `Action`, else in `Operation`.
 - `sourceIPAddress` is the address the request came from and `userAgent` its `User-Agent`; `requestID` is the one
   IAM answered with. `userIdentity` is the caller as it was before the call ran, so a key that deletes itself is
   still recorded as its user's.
@@ -246,6 +264,13 @@ one STS ran, one STS refused, and, with `floci.services.iam.enforcement-enabled`
   gives its `identityProvider` and `principalId`. They are recorded once STS accepted the assertion or the token; the guide says some non-authenticated STS requests "might
   not be logged". They are recorded in the account of the role, in its event history and its trails, as the guide's
   table gives the caller's account as "n/a" and its examples' `recipientAccountId` is the role's account.
+- An `AssumeRole` of a role of another account is recorded in both accounts, as the guide says the call "is logged in
+  the calling account and the account where the AWS STS operation is performed". The role's account records the
+  caller as an `AWSAccount`, by its `accountId` and `principalId` ("Account number and principal ID (if a user)", the
+  guide's table). The two records carry the same time, `requestID` and `sharedEventID`, each its own `eventID` and
+  `recipientAccountId`; a call in one account carries no `sharedEventID`. A refused one is recorded in the caller's
+  account alone: "CloudTrail does not log denied AWS STS requests in the target account for cross-account role
+  assumptions". `AssumeRoot` is recorded in the caller's account alone.
 - An error is recorded under the code STS answered with. A refused call (`AccessDenied`) is recorded with its message
   and request ID, `"requestParameters": null` and no `resources`; any other error keeps the request's members.
 - `sourceIPAddress` is the address the request came from and `userAgent` its `User-Agent`. Like every management

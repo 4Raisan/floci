@@ -20,7 +20,10 @@ import static io.floci.aws.services.glue.iceberg.S3TablesIcebergCatalog.arnPrefi
 import static io.floci.aws.testing.IamTestPolicies.allow;
 import static io.floci.aws.testing.SignedRestRequests.denied;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.emptyString;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.nullValue;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
 /**
@@ -44,13 +47,25 @@ class S3TablesIcebergIamIntegrationTest {
         String table = prefix + "/namespaces/analytics/tables/events";
         try (SignedIamUsers.User user = SignedIamUsers.createUser(endpoint, "s3t-iceberg-")) {
             AwsRequestSigner signer = user.signer("s3tables");
-            denied(send(signer, "GET", "/iceberg/v1/config?warehouse=" + encoded(bucket), null),
-                    "s3tables:GetTableBucket");
+            send(signer, "GET", "/iceberg/v1/config?warehouse=" + encoded(bucket), null).then()
+                    .statusCode(403)
+                    .contentType("application/json")
+                    .header("x-amzn-ErrorType", nullValue())
+                    .body("size()", equalTo(1))
+                    .body("error.size()", equalTo(3))
+                    .body("error.code", equalTo(403))
+                    .body("error.type", equalTo("AccessDeniedException"))
+                    .body("error.message", containsString("not authorized to perform: s3tables:GetTableBucket"))
+                    .body("error.message", containsString("on resource: " + bucket));
+            send(signer, "GET", "/buckets/" + encoded(bucket), null).then().statusCode(403)
+                    .body("__type", equalTo("AccessDeniedException"))
+                    .body("error", nullValue());
             denied(send(signer, "GET", prefix + "/namespaces", null), "s3tables:ListNamespaces");
             denied(send(signer, "POST", prefix + "/namespaces", "{\"namespace\":[\"analytics\"]}"),
                     "s3tables:CreateNamespace");
             denied(send(signer, "GET", prefix + "/namespaces/analytics", null), "s3tables:GetNamespace");
-            send(signer, "HEAD", prefix + "/namespaces/analytics", null).then().statusCode(403);
+            send(signer, "HEAD", prefix + "/namespaces/analytics", null).then().statusCode(403)
+                    .body(emptyString());
             denied(send(signer, "DELETE", prefix + "/namespaces/analytics", null), "s3tables:DeleteNamespace");
             denied(send(signer, "GET", prefix + "/namespaces/analytics/tables", null), "s3tables:ListTables");
             denied(send(signer, "POST", prefix + "/namespaces/analytics/tables", "{\"name\":\"events\"}"),
@@ -132,6 +147,35 @@ class S3TablesIcebergIamIntegrationTest {
     private static void notDenied(Response response) {
         assertNotEquals(403, response.statusCode(), response.asString());
         response.then().body(not(containsString("not authorized to perform")));
+    }
+
+    @Test
+    void aPutTableDataDenialKeepsTheIcebergErrorModel() throws Exception {
+        String bucket = createBucket();
+        String tables = "/iceberg/v1/" + arnPrefix(bucket) + "/namespaces/analytics/tables";
+        try {
+            createTable(bucket, "analytics", "events");
+            try (SignedIamUsers.User user = SignedIamUsers.createUser(endpoint, "s3t-iceberg-", "access",
+                    allow("[\"s3tables:CreateTable\",\"s3tables:UpdateTableMetadataLocation\"]", "*"))) {
+                AwsRequestSigner signer = user.signer("s3tables");
+                assertIcebergPutTableDataDenied(send(signer, "POST", tables, "{\"name\":\"orders\"}"));
+                assertIcebergPutTableDataDenied(send(signer, "POST", tables + "/events",
+                        "{\"requirements\":[],\"updates\":[]}"));
+            }
+        } finally {
+            send(admin, "DELETE", "/tables/" + encoded(bucket) + "/analytics/events", null);
+            send(admin, "DELETE", "/namespaces/" + encoded(bucket) + "/analytics", null);
+            send(admin, "DELETE", "/buckets/" + encoded(bucket), null).then().statusCode(204);
+        }
+    }
+
+    private static void assertIcebergPutTableDataDenied(Response response) {
+        response.then().statusCode(403)
+                .header("x-amzn-ErrorType", nullValue())
+                .body("size()", equalTo(1))
+                .body("error.code", equalTo(403))
+                .body("error.type", equalTo("AccessDeniedException"))
+                .body("error.message", containsString("not authorized to perform: s3tables:PutTableData"));
     }
 
     /** Creates a table through the Iceberg endpoint, so it holds metadata a load reads, and answers its ARN. */

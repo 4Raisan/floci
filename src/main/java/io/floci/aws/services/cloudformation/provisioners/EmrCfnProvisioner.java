@@ -24,7 +24,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -210,8 +209,7 @@ public class EmrCfnProvisioner implements CfnResourceProvisioner {
         if (ctx.isUpdate()) {
             ReplacementCleanup.endRollbackRetry(r);
         }
-        Map<String, String> attributesBefore = new HashMap<>(r.getAttributes());
-        boolean stub = CfnResourceDispatcher.isStub(ctx.priorPhysicalId(), attributesBefore);
+        boolean stub = CfnResourceDispatcher.isStub(ctx.priorPhysicalId(), r.getAttributes());
         switch (r.getResourceType()) {
             case SECURITY_CONFIGURATION -> provisionSecurityConfiguration(r, props, ctx, stub);
             case CLUSTER -> provisionCluster(r, props, ctx, stub);
@@ -220,7 +218,6 @@ public class EmrCfnProvisioner implements CfnResourceProvisioner {
             case INSTANCE_FLEET -> provisionInstanceFleet(r, props, ctx, stub);
             default -> throw new IllegalStateException("EmrCfnProvisioner cannot provision " + r.getResourceType());
         }
-        ReplacementCleanup.record(r, ctx, attributesBefore);
     }
 
     private void provisionSecurityConfiguration(StackResource r, JsonNode props, ProvisionContext ctx, boolean stub) {

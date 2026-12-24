@@ -11,6 +11,7 @@ import io.floci.aws.core.common.AwsQueryResponse;
 import io.floci.aws.core.common.AwsRegionFacts;
 import io.floci.aws.core.common.BackupWindows;
 import io.floci.aws.core.common.PaginatedResult;
+import io.floci.aws.core.common.RdsFamilyQuerySupport;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.XmlBuilder;
 import io.floci.aws.core.common.docker.ContainerRejectedException;
@@ -397,7 +398,7 @@ public class RdsQueryHandler {
         if (dbInstanceClass == null) {
             dbInstanceClass = "db.t3.micro";
         }
-        if (engineVersion == null) {
+        if (engineVersion == null && (dbClusterIdentifier == null || dbClusterIdentifier.isBlank())) {
             engineVersion = defaultEngineVersion(engine);
         }
 
@@ -448,6 +449,14 @@ public class RdsQueryHandler {
                 throw new AwsException("DBInstanceNotFound",
                         "DBInstance " + identifier + " not found.", 404);
             }
+            // The db-cluster-id filter keeps the instances of the named clusters (identifiers or ARNs); without it
+            // a caller asking for one cluster's instances got every instance in the account.
+            List<String> clusterIds = extractRdsFilterValues(params, "db-cluster-id");
+            if (!clusterIds.isEmpty()) {
+                result = result.stream()
+                        .filter(i -> RdsFamilyQuerySupport.inCluster(i.getDbClusterIdentifier(), i.getDbInstanceArn(), clusterIds))
+                        .toList();
+            }
             List<String> engines = engineFilter(params);
             XmlBuilder xml = new XmlBuilder().start("DBInstances");
             for (DbInstance i : result) {
@@ -462,12 +471,14 @@ public class RdsQueryHandler {
             boolean listForm = (identifier == null || identifier.isBlank())
                     && extractRdsFilterValues(params, "dbi-resource-id").isEmpty();
             if (listForm && (engines.isEmpty() || engines.contains(DOCDB_ENGINE))) {
-                for (String row : docDbQueryHandler.instanceRowsXml(filterId)) {
+                for (String row : clusterIds.isEmpty() ? docDbQueryHandler.instanceRowsXml(filterId)
+                        : docDbQueryHandler.instanceRowsXml(filterId, clusterIds)) {
                     xml.start("DBInstance").raw(row).end("DBInstance");
                 }
             }
             if (listForm && (engines.isEmpty() || engines.contains(NEPTUNE_ENGINE))) {
-                for (String row : neptuneQueryHandler.instanceRowsXml(filterId, region)) {
+                for (String row : clusterIds.isEmpty() ? neptuneQueryHandler.instanceRowsXml(filterId, region)
+                        : neptuneQueryHandler.instanceRowsXml(filterId, region, clusterIds)) {
                     xml.start("DBInstance").raw(row).end("DBInstance");
                 }
             }
@@ -939,9 +950,16 @@ public class RdsQueryHandler {
         Boolean publiclyAccessible;
         Boolean deletionProtection;
         try {
-            // These request members are accepted, but their modify behavior is not yet emulated.
+            // MultiAZ is accepted, but its modify behavior is not yet emulated; the managed-password members are validated below.
             parseOptionalBoolean(params, "MultiAZ");
-            parseOptionalBoolean(params, "ManageMasterUserPassword");
+            Boolean manage = parseOptionalBoolean(params, "ManageMasterUserPassword");
+            String secretKey = params.getFirst("MasterUserSecretKmsKeyId");
+            RdsService.validatePasswordNotManaged(manage, newPassword);
+            if (secretKey != null || Boolean.FALSE.equals(manage)) {
+                boolean currentlyManaged = service.getDbInstance(id, region).getMasterUserSecretArn() != null;
+                RdsService.validateSecretKeyNeedsManagement(manage, secretKey, currentlyManaged);
+                RdsService.validatePasswordNeededToUnmanage(manage, newPassword, currentlyManaged);
+            }
             iamEnabled = parseOptionalBoolean(params, "EnableIAMDatabaseAuthentication");
             autoMinorVersionUpgrade = parseOptionalBoolean(params, "AutoMinorVersionUpgrade");
             publiclyAccessible = parseOptionalBoolean(params, "PubliclyAccessible");
@@ -1011,7 +1029,9 @@ public class RdsQueryHandler {
                 params.getFirst("CACertificateIdentifier"),
                 params.getFirst("LicenseModel"),
                 optionalInt(params.getFirst("Iops")),
-                optionalInt(params.getFirst("StorageThroughput")));
+                optionalInt(params.getFirst("StorageThroughput")),
+                params.getFirst("PerformanceInsightsKMSKeyId"),
+                params.getFirst("DatabaseInsightsMode"));
     }
 
     /**
@@ -1657,6 +1677,7 @@ public class RdsQueryHandler {
         Boolean manageMasterUserPassword = manageStr != null ? Boolean.parseBoolean(manageStr) : null;
         String masterUserSecretKmsKeyId = params.getFirst("MasterUserSecretKmsKeyId");
         try {
+            RdsService.validatePasswordNotManaged(manageMasterUserPassword, newPassword);
             Boolean copyTagsToSnapshot = parseOptionalBoolean(params, "CopyTagsToSnapshot");
             LogExportChanges exportChanges = cloudwatchLogsExportChanges(params);
             Double serverlessV2Min = parseDoubleParam(params, "ServerlessV2ScalingConfiguration.MinCapacity");
@@ -3588,6 +3609,7 @@ public class RdsQueryHandler {
     }
 
     private String dbInstanceInnerXml(DbInstance i) {
+        RdsService.PerformanceInsightsSettings insights = service.effectivePerformanceInsights(i);
         DbEndpoint ep = i.getEndpoint();
         String engineStr = instanceEngine(i);
         String statusStr = statusLabel(reportedStatus(i));
@@ -3646,7 +3668,7 @@ public class RdsQueryHandler {
            .elem("DbiResourceId", i.getDbiResourceId())
            .elem("DBInstanceArn", i.getDbInstanceArn())
            .elem("MonitoringInterval", i.getMonitoringInterval())
-           .elem("PerformanceInsightsEnabled", i.isPerformanceInsightsEnabled())
+           .elem("PerformanceInsightsEnabled", insights.enabled())
            .elem("EngineLifecycleSupport", i.getEngineLifecycleSupport());
         if (i.getBackupRetentionPeriod() > 0) {
             // Point in time restore copies the source's current data, so the latest restorable time is now.
@@ -3655,8 +3677,14 @@ public class RdsQueryHandler {
         if (i.getMonitoringRoleArn() != null && !i.getMonitoringRoleArn().isBlank()) {
             xml.elem("MonitoringRoleArn", i.getMonitoringRoleArn());
         }
-        if (i.isPerformanceInsightsEnabled()) {
-            xml.elem("PerformanceInsightsRetentionPeriod", i.getPerformanceInsightsRetentionPeriod());
+        if (insights.mode() != null) {
+            xml.elem("DatabaseInsightsMode", insights.mode());
+        }
+        if (insights.enabled()) {
+            if (i.getPerformanceInsightsKmsKeyId() != null) {
+                xml.elem("PerformanceInsightsKMSKeyId", i.getPerformanceInsightsKmsKeyId());
+            }
+            xml.elem("PerformanceInsightsRetentionPeriod", insights.retentionDays());
         }
         if (i.getMaxAllocatedStorage() != null) {
             xml.elem("MaxAllocatedStorage", i.getMaxAllocatedStorage());

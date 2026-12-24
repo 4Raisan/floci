@@ -3,14 +3,16 @@ package io.floci.aws.services.floci.duck;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.dns.EmbeddedDnsServer;
 import io.floci.aws.core.common.docker.ContainerBuilder;
-import io.floci.aws.core.common.docker.ContainerDetector;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager;
 import io.floci.aws.core.common.docker.ContainerSpec;
-import io.floci.aws.core.common.docker.DockerHostResolver;
+import io.floci.aws.core.common.docker.ContainerStorageHelper;
+import io.floci.core.docker.ContainerDetector;
+import io.floci.core.docker.DockerHostResolver;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
 import java.lang.reflect.Field;
+import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -106,7 +108,7 @@ class FlociDuckManagerTest {
         EmulatorConfig config = mock(EmulatorConfig.class, RETURNS_DEEP_STUBS);
         when(config.services().duck().url()).thenReturn(Optional.empty());
         when(config.services().duck().defaultImage()).thenReturn("duck-test-image");
-        when(config.services().dockerNetwork()).thenReturn(Optional.empty());
+        when(config.docker().network()).thenReturn(Optional.empty());
         when(config.docker().resourceNamespace()).thenReturn(Optional.empty());
         when(config.docker().logMaxSize()).thenReturn("10m");
         when(config.docker().logMaxFile()).thenReturn("3");
@@ -123,6 +125,61 @@ class FlociDuckManagerTest {
         ArgumentCaptor<ContainerSpec> spec = ArgumentCaptor.forClass(ContainerSpec.class);
         verify(lifecycle).createAndStart(spec.capture());
         assertTrue(spec.getValue().init());
+        assertEquals("duck", spec.getValue().labels().get(ContainerStorageHelper.SERVICE_LABEL),
+                "the sidecar's service names it in floci.docker.service-memory-mb");
+    }
+
+    @Test
+    void containerGetsTheConfiguredTokenAndNoneWhenUnset() {
+        assertTrue(startedEnv("duck-secret").contains("FLOCI_DUCK_TOKEN=duck-secret"));
+        assertTrue(startedEnv(null).stream().noneMatch(env -> env.startsWith("FLOCI_DUCK_TOKEN=")));
+    }
+
+    @Test
+    void aBlankOrUnsendableTokenStopsTheStartWithoutQuotingIt() {
+        for (String token : List.of(" ", "\t", "duck secret", "duck-secret\r\nX-Injected: 1", "duck-sécret")) {
+            EmulatorConfig config = containerConfig(token);
+            ContainerLifecycleManager lifecycle = mock(ContainerLifecycleManager.class);
+            FlociDuckManager manager = new FlociDuckManager(new ContainerBuilder(
+                    config, mock(DockerHostResolver.class), mock(EmbeddedDnsServer.class)),
+                    lifecycle, mock(ContainerDetector.class), config);
+
+            IllegalStateException refused = assertThrows(IllegalStateException.class, manager::ensureReady);
+            assertTrue(refused.getMessage().contains("floci.services.duck.token"), refused.getMessage());
+            if (!token.isBlank()) {
+                assertFalse(refused.getMessage().contains(token.strip()), refused.getMessage());
+            }
+            assertTrue(refused.getCause() == null);
+            verifyNoInteractions(lifecycle);
+        }
+    }
+
+    private static EmulatorConfig containerConfig(String token) {
+        EmulatorConfig config = mock(EmulatorConfig.class, RETURNS_DEEP_STUBS);
+        when(config.services().duck().url()).thenReturn(Optional.empty());
+        when(config.services().duck().defaultImage()).thenReturn("duck-test-image");
+        when(config.services().duck().token()).thenReturn(Optional.ofNullable(token));
+        when(config.docker().network()).thenReturn(Optional.empty());
+        when(config.docker().resourceNamespace()).thenReturn(Optional.empty());
+        when(config.docker().logMaxSize()).thenReturn("10m");
+        when(config.docker().logMaxFile()).thenReturn("3");
+        return config;
+    }
+
+    private static List<String> startedEnv(String token) {
+        EmulatorConfig config = containerConfig(token);
+        ContainerBuilder builder = new ContainerBuilder(
+                config, mock(DockerHostResolver.class), mock(EmbeddedDnsServer.class));
+        ContainerLifecycleManager lifecycle = mock(ContainerLifecycleManager.class);
+        when(lifecycle.createAndStart(any())).thenThrow(new IllegalStateException("no Docker in this unit test"));
+        FlociDuckManager manager = new FlociDuckManager(
+                builder, lifecycle, mock(ContainerDetector.class), config);
+
+        assertThrows(IllegalStateException.class, manager::ensureReady);
+
+        ArgumentCaptor<ContainerSpec> spec = ArgumentCaptor.forClass(ContainerSpec.class);
+        verify(lifecycle).createAndStart(spec.capture());
+        return spec.getValue().env();
     }
 
     private static void setField(Object target, String name, Object value) throws Exception {

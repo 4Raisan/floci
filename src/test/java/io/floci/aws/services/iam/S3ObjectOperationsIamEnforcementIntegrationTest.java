@@ -649,6 +649,43 @@ class S3ObjectOperationsIamEnforcementIntegrationTest {
     }
 
     @Test
+    void aWriteNamingItsKmsKeyByItsIdOrAnAliasIsCheckedAsTheKeysArn() {
+        // The S3 user guide: a policy names the key of s3:x-amz-server-side-encryption-aws-kms-key-id by "a key Amazon
+        // Resource Name (ARN)", and "the AWS KMS key ID that Amazon S3 uses for object encryption must match the AWS
+        // KMS key ID in the policy". A write naming its key by its ID, an alias or the alias's ARN is checked as the
+        // key's ARN, and so are a part and a completion, which carry what their upload named.
+        Fixture f = new Fixture("kms-named", false);
+        String keyArn = f.kmsKey();
+        String keyId = keyArn.substring(keyArn.lastIndexOf('/') + 1);
+        String alias = "alias/" + f.bucket;
+        f.kmsCall("CreateAlias", "{\"AliasName\":\"" + alias + "\",\"TargetKeyId\":\"" + keyId + "\"}");
+        String aliasArn = keyArn.substring(0, keyArn.indexOf(":key/")) + ":" + alias;
+        String other = f.kmsKey();
+        f.policy(f.allow("s3:PutObject", "s3:GetObject") + ",{\"Effect\":\"Allow\",\"Action\":"
+                + "[\"kms:GenerateDataKey\",\"kms:Decrypt\"],\"Resource\":\"*\"},{\"Effect\":\"Deny\","
+                + "\"Action\":\"s3:PutObject\",\"Resource\":\"*\",\"Condition\":{\"StringNotEquals\":"
+                + "{\"s3:x-amz-server-side-encryption-aws-kms-key-id\":\"" + keyArn + "\"}}}");
+        List<String> names = List.of(keyArn, keyId, alias, aliasArn);
+        for (int written = 0; written < names.size(); written++) {
+            f.encrypted(names.get(written)).body("x").when().put(f.path("a/" + written)).then().statusCode(200);
+        }
+        denied(f.encrypted(other).body("x").when().put(f.path("a/other")).then(), "s3:PutObject");
+        f.encrypted(alias).header("x-amz-copy-source", "/" + f.bucket + "/a/1")
+                .when().put(f.path("a/copied")).then().statusCode(200);
+        denied(f.encrypted(other).header("x-amz-copy-source", "/" + f.bucket + "/a/1")
+                .when().put(f.path("a/copied")).then(), "s3:PutObject");
+
+        String uploadId = f.encrypted(alias).queryParam("uploads", "").when().post(f.path("a/upload")).then()
+                .statusCode(200).extract().path("InitiateMultipartUploadResult.UploadId");
+        String eTag = f.user().queryParam("partNumber", 1).queryParam("uploadId", uploadId).body("part")
+                .when().put(f.path("a/upload")).then().statusCode(200).extract().header("ETag");
+        f.user().queryParam("uploadId", uploadId).body("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber>"
+                + "<ETag>" + eTag + "</ETag></Part></CompleteMultipartUpload>").when().post(f.path("a/upload"))
+                .then().statusCode(200);
+        denied(f.encrypted(other).queryParam("uploads", "").when().post(f.path("a/refused")).then(), "s3:PutObject");
+    }
+
+    @Test
     void aKeyUseThroughS3CarriesTheCallersAccountAndTheKeysOfItsContext() {
         // A request S3 sends KMS as the caller carries kms:CallerAccount, the caller's account, and
         // kms:EncryptionContextKeys, the key of each pair of the encryption context S3 sends, as the caller's own does.
@@ -685,8 +722,8 @@ class S3ObjectOperationsIamEnforcementIntegrationTest {
     void anObjectUnderACustomerManagedKeyNeedsTheKeysActionsThroughS3() {
         // The S3 user guide: a PutObject encrypting with an AWS KMS customer managed key needs kms:GenerateDataKey on
         // it, and a GetObject, or a copy, of an object encrypted with one kms:Decrypt, which S3 asks KMS for as the
-        // caller, so kms:ViaService names S3's endpoint. The AWS managed key needs neither, and a key KMS holds
-        // nothing under is left to S3.
+        // caller, so kms:ViaService names S3's endpoint. The AWS managed key's policy lets the account use it through
+        // S3, so it needs neither of the caller, and a key KMS holds nothing under is left to S3.
         Fixture f = new Fixture("kms-object", false);
         String keyArn = f.kmsKey();
         String throughS3 = f.allowKey(keyArn, "s3.us-east-1.amazonaws.com", "kms:GenerateDataKey", "kms:Decrypt");

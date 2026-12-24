@@ -33,6 +33,7 @@ public class SqsCfnProvisioner implements CfnResourceProvisioner {
 
     private static final Logger LOG = Logger.getLogger(SqsCfnProvisioner.class);
     private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
+    private static final String QUEUE_POLICY = "AWS::SQS::QueuePolicy";
     private static final String POLICY_QUEUES_ATTR = "__FlociQueuePolicyQueues";
     private static final List<String> MISSING_QUEUE_CODES =
             List.of("AWS.SimpleQueueService.NonExistentQueue", "QueueDoesNotExist");
@@ -84,7 +85,8 @@ public class SqsCfnProvisioner implements CfnResourceProvisioner {
     @Override
     public void delete(String resourceType, String physicalId, String region) {
         if ("AWS::SQS::Queue".equals(resourceType)) {
-            sqsService.deleteQueue(physicalId, region);
+            CfnDeletes.safeDelete("SQS queue", physicalId, () -> sqsService.deleteQueue(physicalId, region),
+                    MISSING_QUEUE_CODES.toArray(String[]::new));
         }
         // AWS::SQS::QueuePolicy's physical id does not name its queues; see delete(StackResource, String).
     }
@@ -170,6 +172,12 @@ public class SqsCfnProvisioner implements CfnResourceProvisioner {
             }
         }
         return false;
+    }
+
+    @Override
+    public String generatedName(String resourceType, JsonNode properties, String generated) {
+        return "true".equalsIgnoreCase(JsonNodes.asText(properties.path("FifoQueue"))) ? generated + ".fifo"
+                : generated;
     }
 
     private void provisionQueue(StackResource r, JsonNode props, ProvisionContext ctx) {
@@ -319,9 +327,18 @@ public class SqsCfnProvisioner implements CfnResourceProvisioner {
 
     private void provisionQueuePolicy(StackResource r, JsonNode props, ProvisionContext ctx) {
         r.getAttributes().remove(CfnRollback.SQS_QUEUE_POLICY_UPDATE_SNAPSHOT_ATTR);
-        List<String> queues = ctx.resolveStringList(props, "Queues").stream()
-                .filter(q -> !q.isBlank())
-                .toList();
+        CfnPropertyTypes.Reader types = new CfnPropertyTypes.Reader(ctx.engine());
+        JsonNode queueList = types.readProperty(QUEUE_POLICY, props, "Queues");
+        types.finish();
+        List<String> queues = new ArrayList<>();
+        if (queueList != null) {
+            for (JsonNode queue : queueList) {
+                String queueUrl = JsonNodes.asText(queue);
+                if (!queueUrl.isBlank()) {
+                    queues.add(queueUrl);
+                }
+            }
+        }
         if (queues.isEmpty()) {
             throw new AwsException("ValidationError",
                     "AWS::SQS::QueuePolicy requires at least one queue URL in Queues.", 400);
@@ -330,32 +347,52 @@ public class SqsCfnProvisioner implements CfnResourceProvisioner {
             throw new AwsException("ValidationError",
                     "AWS::SQS::QueuePolicy requires a PolicyDocument.", 400);
         }
-        String policy = ctx.engine().resolveJsonAttribute(props.path("PolicyDocument"));
+        String policy = ctx.engine().resolveJsonAttributeStrict(props.path("PolicyDocument"));
         if (policy == null || policy.isBlank()) {
             throw new AwsException("ValidationError",
                     "AWS::SQS::QueuePolicy requires a PolicyDocument.", 400);
         }
         List<String> priorQueues = ctx.isUpdate() ? readQueueUrls(r) : List.of();
+        boolean create = !ctx.isUpdate();
         if (ctx.isUpdate()) {
             snapshotQueuePolicies(r, priorQueues, queues, ctx.region());
         }
+        if (create) {
+            // A policy has no backing entity, so give it an id before the first write. If a later
+            // write fails, the engine's create rollback needs both an id and the ownership marker
+            // to call delete(), which clears the queues recorded below.
+            r.setPhysicalId("queue-policy-" + UUID.randomUUID().toString().substring(0, 8));
+            r.getAttributes().put(CfnRollback.ROLLBACK_OWNED_ATTR, "true");
+        }
         Set<String> attemptedQueues = new HashSet<>();
         CfnRollback.guarded(r, ctx, false, () -> { }, () -> undoQueuePolicyWrites(r, attemptedQueues),
-                () -> writeQueuePolicies(queues, priorQueues, policy, ctx.region(), attemptedQueues));
-        // A policy has no backing entity, so its id only has to stay put across updates.
-        r.setPhysicalId(ctx.isUpdate()
-                ? ctx.priorPhysicalId()
-                : "queue-policy-" + UUID.randomUUID().toString().substring(0, 8));
+                () -> writeQueuePolicies(r, create, queues, priorQueues, policy, ctx.region(), attemptedQueues));
+        if (create) {
+            r.getAttributes().remove(CfnRollback.ROLLBACK_OWNED_ATTR);
+        } else {
+            // A policy's id only has to stay put across updates.
+            r.setPhysicalId(ctx.priorPhysicalId());
+        }
         r.getAttributes().put("Id", r.getPhysicalId());
         r.getAttributes().put(POLICY_QUEUES_ATTR, writeQueueUrls(queues));
     }
 
-    /** Adds each queue to {@code attemptedQueues} before writing it, so a failure knows how far it got. */
-    private void writeQueuePolicies(List<String> queues, List<String> priorQueues, String policy, String region,
+    /**
+     * Adds each queue to {@code attemptedQueues} before writing it, so a failure knows how far it
+     * got. On create it also records each completed write in {@code __FlociQueuePolicyQueues} so a
+     * stack rollback clears every policy the resource already applied.
+     */
+    private void writeQueuePolicies(StackResource r, boolean recordApplied, List<String> queues,
+                                    List<String> priorQueues, String policy, String region,
                                     Set<String> attemptedQueues) {
+        List<String> applied = new ArrayList<>();
         for (String queueUrl : queues) {
             attemptedQueues.add(queueUrl);
             sqsService.setQueueAttributes(queueUrl, Map.of("Policy", policy), region);
+            if (recordApplied) {
+                applied.add(queueUrl);
+                r.getAttributes().put(POLICY_QUEUES_ATTR, writeQueueUrls(applied));
+            }
         }
         // SQS keys a queue on the path of its URL, so the same queue under another host is still listed.
         Set<String> currentQueues = new HashSet<>();

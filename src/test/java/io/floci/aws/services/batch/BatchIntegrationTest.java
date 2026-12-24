@@ -1,18 +1,30 @@
 package io.floci.aws.services.batch;
 
+import io.floci.aws.testing.AwsTestClients;
 import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.response.Response;
 import io.restassured.specification.RequestSpecification;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.batch.BatchClient;
+import software.amazon.awssdk.services.batch.model.JobDetail;
+import software.amazon.awssdk.services.batch.model.JobStatus;
+import software.amazon.awssdk.services.batch.model.JobSummary;
+import software.amazon.awssdk.services.batch.model.ListJobsRequest;
+import software.amazon.awssdk.services.batch.model.ListJobsResponse;
 
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 import static io.restassured.RestAssured.given;
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -23,6 +35,8 @@ import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @QuarkusTest
@@ -212,42 +226,37 @@ class BatchIntegrationTest {
     }
 
     @Test
-    void listJobsPaginatesNewestFirst() throws Exception {
+    void listJobsPaginatesNewestFirst() {
         String suffix = uniqueSuffix();
         String queueArn = createQueue("batch-page-queue-" + suffix, createComputeEnvironment("batch-page-ce-" + suffix));
         String definitionArn = registerJobDefinition("batch-page-job-" + suffix, "[\"ok\"]", "[]");
-        String firstName = "batch-page-first-" + suffix;
-        String secondName = "batch-page-second-" + suffix;
+        String firstId = submit(queueArn, definitionArn, "batch-page-first-" + suffix);
+        String secondId = submit(queueArn, definitionArn, "batch-page-second-" + suffix);
 
-        submit(queueArn, definitionArn, firstName);
-        Thread.sleep(5);
-        submit(queueArn, definitionArn, secondName);
+        try (BatchClient batch = AwsTestClients.create(BatchClient.builder(), "test", Region.US_EAST_1)) {
+            ListJobsRequest request = ListJobsRequest.builder()
+                    .jobQueue(queueArn).jobStatus(JobStatus.SUCCEEDED).maxResults(1).build();
+            ListJobsResponse firstPage = batch.listJobs(request);
+            assertEquals(1, firstPage.jobSummaryList().size());
+            assertNotNull(firstPage.nextToken());
 
-        String nextToken = givenJson("""
-                {"jobQueue":"%s","jobStatus":"SUCCEEDED","maxResults":1}
-                """.formatted(queueArn))
-        .when()
-            .post("/v1/listjobs")
-        .then()
-            .statusCode(200)
-            .body("jobSummaryList", hasSize(1))
-            .body("jobSummaryList[0].jobName", equalTo(secondName))
-            .body("nextToken", equalTo("1"))
-            .extract().path("nextToken");
+            ListJobsResponse lastPage = batch.listJobs(request.toBuilder().nextToken(firstPage.nextToken()).build());
+            assertEquals(1, lastPage.jobSummaryList().size());
+            assertNull(lastPage.nextToken());
 
-        givenJson("""
-                {"jobQueue":"%s","jobStatus":"SUCCEEDED","maxResults":1,"nextToken":"%s"}
-                """.formatted(queueArn, nextToken))
-        .when()
-            .post("/v1/listjobs")
-        .then()
-            .statusCode(200)
-            .body("jobSummaryList", hasSize(1))
-            .body("jobSummaryList[0].jobName", equalTo(firstName));
+            JobSummary first = firstPage.jobSummaryList().getFirst();
+            JobSummary last = lastPage.jobSummaryList().getFirst();
+            assertThat(List.of(first.jobId(), last.jobId()), containsInAnyOrder(firstId, secondId));
+            Map<String, Long> createdAt = batch.describeJobs(r -> r.jobs(firstId, secondId)).jobs().stream()
+                    .collect(Collectors.toMap(JobDetail::jobId, JobDetail::createdAt));
+            assertEquals(createdAt.get(first.jobId()), first.createdAt());
+            assertEquals(createdAt.get(last.jobId()), last.createdAt());
+            assertTrue(first.createdAt() >= last.createdAt(), "Pages must be in descending creation order");
+        }
     }
 
     @Test
-    void listJobsUsesAwsFilters() throws Exception {
+    void listJobsUsesAwsFilters() {
         String suffix = uniqueSuffix();
         String queueArn = createQueue("batch-dedupe-queue-" + suffix, createComputeEnvironment("batch-dedupe-ce-" + suffix));
         String definitionArn = registerJobDefinition("batch-dedupe-job-" + suffix, "[\"ok\"]", "[]");
@@ -255,12 +264,9 @@ class BatchIntegrationTest {
         String oldName = prefix + "-old";
         String newName = prefix + "-new";
 
-        submit(queueArn, definitionArn, oldName);
-        Thread.sleep(5);
-        long createdAfter = System.currentTimeMillis();
-        Thread.sleep(5);
-        submit(queueArn, definitionArn, newName);
-        submit(queueArn, definitionArn, "batch-dedupe-other-" + suffix);
+        String oldId = submit(queueArn, definitionArn, oldName);
+        String newId = submit(queueArn, definitionArn, newName);
+        String otherId = submit(queueArn, definitionArn, "batch-dedupe-other-" + suffix);
 
         givenJson("""
                 {
@@ -277,35 +283,47 @@ class BatchIntegrationTest {
             .body("jobSummaryList.find { it.jobName == '%s' }.jobId".formatted(oldName), notNullValue())
             .body("jobSummaryList.find { it.jobName == '%s' }.jobId".formatted(newName), notNullValue());
 
-        givenJson("""
-                {
-                  "jobQueue":"%s",
-                  "jobStatus":"SUCCEEDED",
-                  "filters":[{"name":"AFTER_CREATED_AT","values":["%d"]}]
-                }
-                """.formatted(queueArn, createdAfter))
-        .when()
-            .post("/v1/listjobs")
-        .then()
-            .statusCode(200)
-            .body("jobSummaryList", hasSize(2))
-            .body("jobSummaryList.find { it.jobName == '%s' }.jobId".formatted(newName), notNullValue())
-            .body("jobSummaryList.find { it.jobName == 'batch-dedupe-other-%s' }.jobId".formatted(suffix), notNullValue());
+        try (BatchClient batch = AwsTestClients.create(BatchClient.builder(), "test", Region.US_EAST_1)) {
+            List<JobDetail> jobs = batch.describeJobs(r -> r.jobs(oldId, newId, otherId)).jobs();
+            assertThat(jobs.stream().map(JobDetail::jobId).toList(), containsInAnyOrder(oldId, newId, otherId));
+            List<Long> creationTimes = jobs.stream().map(JobDetail::createdAt).toList();
+            long earliest = Collections.min(creationTimes);
+            assertThat(jobsCreatedAfter(batch, queueArn, earliest - 1), containsInAnyOrder(oldId, newId, otherId));
+
+            long cutoff = firstUnusedTimestampAfter(earliest, creationTimes);
+            List<String> laterIds = jobs.stream().filter(job -> job.createdAt() > cutoff)
+                    .map(JobDetail::jobId).sorted().toList();
+            assertEquals(laterIds, jobsCreatedAfter(batch, queueArn, cutoff).stream().sorted().toList());
+        }
 
         givenJson("""
                 {
                   "jobQueue":"%s",
                   "filters":[
                     {"name":"JOB_NAME","values":["%s*"]},
-                    {"name":"AFTER_CREATED_AT","values":["%d"]}
+                    {"name":"AFTER_CREATED_AT","values":["0"]}
                   ]
                 }
-                """.formatted(queueArn, prefix, createdAfter))
+                """.formatted(queueArn, prefix))
         .when()
             .post("/v1/listjobs")
         .then()
             .statusCode(400)
             .body("__type", equalTo("ClientException"));
+    }
+
+    private static long firstUnusedTimestampAfter(long timestamp, List<Long> creationTimes) {
+        long cutoff = timestamp + 1;
+        while (creationTimes.contains(cutoff)) {
+            cutoff++;
+        }
+        return cutoff;
+    }
+
+    private List<String> jobsCreatedAfter(BatchClient batch, String queueArn, long cutoff) {
+        ListJobsResponse result = batch.listJobs(r -> r.jobQueue(queueArn).jobStatus(JobStatus.SUCCEEDED)
+                .filters(f -> f.name("AFTER_CREATED_AT").values(Long.toString(cutoff))));
+        return result.jobSummaryList().stream().map(JobSummary::jobId).toList();
     }
 
     @Test
