@@ -1704,10 +1704,18 @@ public class ApiGatewayService implements ResourceProvider, Resettable, PassedRo
                 && STAGE_CONSTRAINTS.violations("CreateStage", "cacheClusterSize", StringNode.valueOf(size)).isEmpty();
     }
 
-    /** Stack patch: capture only changed fields under the same monitor as direct stage edits. */
+    /**
+     * Stack patch: capture only changed fields under the same monitor as direct stage edits. A deployment the stage
+     * is not on already must be one of the API. {@link #restoreStage} does not check it: a rollback puts back what
+     * the stage had, even a deployment deleted since.
+     */
     public synchronized Map<String, String> updateStageForStack(String region, String apiId, String stageName,
                                                                Map<String, String> changes,
                                                                Map<String, ObjectNode> methodChanges) {
+        String deploymentId = changes.get("/deploymentId");
+        if (deploymentId != null && !deploymentId.equals(getStage(region, apiId, stageName).getDeploymentId())) {
+            requireStageDeployment(region, apiId, deploymentId);
+        }
         Map<String, String> patch = new HashMap<>(changes);
         methodChanges.forEach((key, fields) -> patch.put(STAGE_METHOD_PATH + key, fields == null ? null : fields.toString()));
         return applyStackStagePatch(region, apiId, stageName, patch);

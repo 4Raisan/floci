@@ -183,6 +183,65 @@ class CloudFormationRestApiStageServiceTest {
         assertEquals(outsideDeployment, apiGateway.getStage(REGION, apiId, "prod").getDeploymentId());
     }
 
+    @Test
+    void anInPlaceUpdateToADeploymentItsApiDoesNotHaveFailsAndChangesNothing() throws Exception {
+        String other = apiGateway.createRestApi(REGION, Map.of("name", "other")).getId();
+        String deleted = ApiGatewayServiceFixture.deploy(apiGateway, REGION, apiId);
+        apiGateway.deleteDeployment(REGION, apiId, deleted);
+
+        for (String missing : List.of("nonexistent12345", deleted,
+                ApiGatewayServiceFixture.deploy(apiGateway, REGION, other))) {
+            run(cfn, STACK, "CREATE", prod(quoted(outsideDeployment), "original"), "CREATE_COMPLETE");
+
+            run(cfn, STACK, "UPDATE", prod(quoted(missing), "changed"), "UPDATE_ROLLBACK_COMPLETE");
+
+            assertRefused(cfn, STACK, "Prod", "Deployment id does not exist");
+            assertProd(outsideDeployment, "original");
+            deleteStack(cfn, STACK);
+        }
+    }
+
+    @Test
+    void aStageFollowsTheDeploymentThatReplacesItsOwnAndRollsBackToIt() throws Exception {
+        run(cfn, STACK, "CREATE", bareDeployment("Deployment1") + prod("{Ref: Deployment1}", "first"),
+                "CREATE_COMPLETE");
+
+        run(cfn, STACK, "UPDATE", bareDeployment("Deployment2") + prod("{Ref: Deployment2}", "second"),
+                "UPDATE_COMPLETE");
+
+        String second = stack(cfn, STACK).getResources().get("Deployment2").getPhysicalId();
+        assertProd(second, "second");
+
+        createOutsideStage();
+        run(cfn, STACK, "UPDATE", bareDeployment("Deployment3") + prod("{Ref: Deployment3}", "third")
+                + refusedAfterProd(), "UPDATE_ROLLBACK_COMPLETE");
+
+        assertProd(second, "second");
+    }
+
+    @Test
+    void aStageWhoseDeploymentIsGoneTakesAnUpdateThatKeepsItAndRollsBackToIt() throws Exception {
+        String gone = ApiGatewayServiceFixture.deploy(apiGateway, REGION, apiId);
+        run(cfn, STACK, "CREATE", prod(quoted(gone), "first"), "CREATE_COMPLETE");
+        apiGateway.deleteDeployment(REGION, apiId, gone);
+
+        run(cfn, STACK, "UPDATE", prod(quoted(gone), "second"), "UPDATE_COMPLETE");
+
+        assertProd(gone, "second");
+
+        createOutsideStage();
+        run(cfn, STACK, "UPDATE", prod(quoted(outsideDeployment), "third") + refusedAfterProd(),
+                "UPDATE_ROLLBACK_COMPLETE");
+
+        assertProd(gone, "second");
+    }
+
+    private void assertProd(String deploymentId, String description) {
+        Stage prod = apiGateway.getStage(REGION, apiId, "prod");
+        assertEquals(deploymentId, prod.getDeploymentId());
+        assertEquals(description, prod.getDescription());
+    }
+
     /** The stage {@code beta}, made through the API and not by a stack. */
     private void createOutsideStage() {
         apiGateway.createStage(REGION, apiId, Map.of("stageName", "beta", "deploymentId", outsideDeployment,
@@ -218,6 +277,32 @@ class CloudFormationRestApiStageServiceTest {
                     Type: AWS::ApiGateway::Stage
                     Properties: {RestApiId: "%s", StageName: %s, DeploymentId: "%s"}
                 """.formatted(logicalId, api, name, deploymentId);
+    }
+
+    /** The stage {@code prod} of the API; {@code deploymentId} is YAML, a {@code quoted} id or a Ref. */
+    private String prod(String deploymentId, String description) {
+        return """
+                  Prod:
+                    Type: AWS::ApiGateway::Stage
+                    Properties: {RestApiId: "%s", StageName: prod, DeploymentId: %s, Description: %s}
+                """.formatted(apiId, deploymentId, description);
+    }
+
+    private static String quoted(String id) {
+        return '"' + id + '"';
+    }
+
+    /** A stage that fails once {@code Prod} is updated, as {@link #createOutsideStage} took its name. */
+    private String refusedAfterProd() {
+        return stage("Beta", "beta", apiId) + "    DependsOn: Prod\n";
+    }
+
+    private String bareDeployment(String logicalId) {
+        return """
+                  %s:
+                    Type: AWS::ApiGateway::Deployment
+                    Properties: {RestApiId: "%s"}
+                """.formatted(logicalId, apiId);
     }
 
     private String deployment(String logicalId, String stageName, String stageDescription) {
