@@ -508,7 +508,7 @@ class StepFunctionsServicePersistenceTest {
 
         private RestartableAslExecutor(Instance<StepFunctionsService> serviceInstance) {
             super(null, null, null, null, null, null, null, null, null, null, null,
-                null, null, null, JacksonConfig.jsonMapper(), null, serviceInstance, null, null, null);
+                null, JacksonConfig.jsonMapper(), null, serviceInstance, null, null, null);
         }
 
         private boolean awaitCompletion() {

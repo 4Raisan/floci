@@ -7,12 +7,8 @@ import com.jayway.jsonpath.PathNotFoundException;
 import io.floci.aws.config.ContainerCaBundle;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsArnUtils;
-import io.floci.aws.core.common.AwsErrorMessages;
 import io.floci.aws.core.common.AwsErrorResponse;
 import io.floci.aws.core.common.AwsException;
-import io.floci.aws.core.common.AwsPartition;
-import io.floci.aws.core.common.AwsPartitions;
-import io.floci.aws.core.common.AwsQueryResponse;
 import io.floci.aws.core.common.CsvParser;
 import io.floci.aws.core.common.CustomResourceLiveness;
 import io.floci.aws.core.common.EpochSeconds;
@@ -24,15 +20,12 @@ import io.floci.aws.core.common.RequestContext;
 import io.floci.aws.core.common.RequestResources;
 import io.floci.aws.core.common.RequestScopes;
 import io.floci.aws.core.common.SdkActionCaller;
-import io.floci.aws.core.common.SdkModels;
 import io.floci.aws.core.common.ServiceRegistry;
 import io.floci.aws.core.common.SsrfProtection;
-import io.floci.aws.services.cloudformation.CloudFormationQueryHandler;
 import io.floci.aws.services.dynamodb.DynamoDbFacade;
 import io.floci.aws.services.dynamodb.DynamoDbJsonHandler;
 import io.floci.aws.services.dynamodb.backend.DynamoDbOperations.Scope;
 import io.floci.aws.services.dynamodb.model.TableDefinition;
-import io.floci.aws.services.ec2.Ec2Service;
 import io.floci.aws.services.ecs.EcsJsonHandler;
 import io.floci.aws.services.ecs.EcsService;
 import io.floci.aws.services.ecs.model.Container;
@@ -75,7 +68,6 @@ import io.floci.aws.services.stepfunctions.model.MapRun;
 import io.floci.aws.services.stepfunctions.model.MockedResponseStep;
 import io.floci.aws.services.stepfunctions.model.MockedTestCase;
 import io.floci.aws.services.stepfunctions.model.StateMachine;
-import io.floci.core.xml.XmlParser;
 import io.vertx.core.MultiMap;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpClientOptions;
@@ -92,8 +84,6 @@ import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
-import jakarta.ws.rs.core.MultivaluedHashMap;
-import jakarta.ws.rs.core.MultivaluedMap;
 import jakarta.ws.rs.core.Response;
 import org.jboss.logging.Logger;
 import tools.jackson.core.JacksonException;
@@ -287,8 +277,6 @@ public class AslExecutor {
     private final DynamoDbJsonHandler dynamoDbJsonHandler;
     private final SqsJsonHandler sqsJsonHandler;
     private final SnsJsonHandler snsJsonHandler;
-    private final CloudFormationQueryHandler cloudFormationHandler;
-    private final Ec2Service ec2Service;
     private final S3Service s3Service;
     private final EcsService ecsService;
     private final EcsJsonHandler ecsJsonHandler;
@@ -346,8 +334,7 @@ public class AslExecutor {
     public AslExecutor(LambdaExecutorService lambdaExecutor, LambdaTargetResolver targetResolver,
                        DynamoDbFacade dynamoDb, DynamoDbJsonHandler dynamoDbJsonHandler,
                        SqsJsonHandler sqsJsonHandler, SnsJsonHandler snsJsonHandler,
-                       CloudFormationQueryHandler cloudFormationHandler,
-                       Ec2Service ec2Service, S3Service s3Service,
+                       S3Service s3Service,
                        EcsService ecsService, EcsJsonHandler ecsJsonHandler,
                        EventBridgeHandler eventBridgeHandler, SchedulerService schedulerService,
                        SchedulerController schedulerController, RdsDataService rdsDataService,
@@ -362,8 +349,8 @@ public class AslExecutor {
                        EventBridgeInvoker eventBridgeInvoker, RegionResolver regionResolver,
                        PassedRoleLookups passedRoleLookups) {
         this(lambdaExecutor, targetResolver, dynamoDb, dynamoDbJsonHandler,
-                sqsJsonHandler, snsJsonHandler, cloudFormationHandler,
-                ec2Service, s3Service, ecsService, ecsJsonHandler,
+                sqsJsonHandler, snsJsonHandler,
+                s3Service, ecsService, ecsJsonHandler,
                 eventBridgeHandler, schedulerService, schedulerController, rdsDataService,
                 objectMapper, jsonataEvaluator, sfnService, config, vertx, customResourceLiveness,
                 Clock.systemUTC(), TimeUnit.NANOSECONDS::sleep, null, redshiftDataHandler, serviceRegistry,
@@ -375,8 +362,7 @@ public class AslExecutor {
     AslExecutor(LambdaExecutorService lambdaExecutor, LambdaTargetResolver targetResolver,
                 DynamoDbFacade dynamoDb, DynamoDbJsonHandler dynamoDbJsonHandler,
                 SqsJsonHandler sqsJsonHandler, SnsJsonHandler snsJsonHandler,
-                CloudFormationQueryHandler cloudFormationHandler,
-                Ec2Service ec2Service, S3Service s3Service,
+                S3Service s3Service,
                 EcsService ecsService, EcsJsonHandler ecsJsonHandler,
                 EventBridgeHandler eventBridgeHandler, SchedulerService schedulerService,
                 SchedulerController schedulerController, RdsDataService rdsDataService,
@@ -410,8 +396,6 @@ public class AslExecutor {
         this.dynamoDbJsonHandler = dynamoDbJsonHandler;
         this.sqsJsonHandler = sqsJsonHandler;
         this.snsJsonHandler = snsJsonHandler;
-        this.cloudFormationHandler = cloudFormationHandler;
-        this.ec2Service = ec2Service;
         this.s3Service = s3Service;
         this.ecsService = ecsService;
         this.ecsJsonHandler = ecsJsonHandler;
@@ -456,8 +440,7 @@ public class AslExecutor {
     AslExecutor(LambdaExecutorService lambdaExecutor, LambdaTargetResolver targetResolver,
                 DynamoDbFacade dynamoDb, DynamoDbJsonHandler dynamoDbJsonHandler,
                 SqsJsonHandler sqsJsonHandler, SnsJsonHandler snsJsonHandler,
-                CloudFormationQueryHandler cloudFormationHandler,
-                Ec2Service ec2Service, S3Service s3Service,
+                S3Service s3Service,
                 EcsService ecsService, EcsJsonHandler ecsJsonHandler,
                 EventBridgeHandler eventBridgeHandler, SchedulerService schedulerService,
                 SchedulerController schedulerController, RdsDataService rdsDataService,
@@ -465,8 +448,8 @@ public class AslExecutor {
                 Instance<StepFunctionsService> sfnService, EmulatorConfig config, Vertx vertx,
                 CustomResourceLiveness customResourceLiveness) {
         this(lambdaExecutor, targetResolver, dynamoDb, dynamoDbJsonHandler,
-                sqsJsonHandler, snsJsonHandler, cloudFormationHandler,
-                ec2Service, s3Service, ecsService, ecsJsonHandler,
+                sqsJsonHandler, snsJsonHandler,
+                s3Service, ecsService, ecsJsonHandler,
                 eventBridgeHandler, schedulerService, schedulerController, rdsDataService,
                 objectMapper, jsonataEvaluator, sfnService, config, vertx, customResourceLiveness,
                 Clock.systemUTC(), TimeUnit.NANOSECONDS::sleep, null, null, null, null, null, null, null, null, null,
@@ -477,8 +460,7 @@ public class AslExecutor {
     AslExecutor(LambdaExecutorService lambdaExecutor, LambdaTargetResolver targetResolver,
                 DynamoDbFacade dynamoDb, DynamoDbJsonHandler dynamoDbJsonHandler,
                 SqsJsonHandler sqsJsonHandler, SnsJsonHandler snsJsonHandler,
-                CloudFormationQueryHandler cloudFormationHandler,
-                Ec2Service ec2Service, S3Service s3Service,
+                S3Service s3Service,
                 EcsService ecsService, EcsJsonHandler ecsJsonHandler,
                 EventBridgeHandler eventBridgeHandler, SchedulerService schedulerService,
                 SchedulerController schedulerController, RdsDataService rdsDataService,
@@ -487,8 +469,8 @@ public class AslExecutor {
                 CustomResourceLiveness customResourceLiveness,
                 Clock clock, Sleeper sleeper, Integer maxWaitSecondsOverride) {
         this(lambdaExecutor, targetResolver, dynamoDb, dynamoDbJsonHandler,
-                sqsJsonHandler, snsJsonHandler, cloudFormationHandler,
-                ec2Service, s3Service, ecsService, ecsJsonHandler,
+                sqsJsonHandler, snsJsonHandler,
+                s3Service, ecsService, ecsJsonHandler,
                 eventBridgeHandler, schedulerService, schedulerController, rdsDataService,
                 objectMapper, jsonataEvaluator, sfnService, config, vertx, customResourceLiveness,
                 clock, sleeper, maxWaitSecondsOverride, null, null, null, null, null, null, null, null, null, null,
@@ -498,8 +480,7 @@ public class AslExecutor {
     AslExecutor(LambdaExecutorService lambdaExecutor, LambdaFunctionStore functionStore,
                 DynamoDbFacade dynamoDb, DynamoDbJsonHandler dynamoDbJsonHandler,
                 SqsJsonHandler sqsJsonHandler, SnsJsonHandler snsJsonHandler,
-                CloudFormationQueryHandler cloudFormationHandler,
-                Ec2Service ec2Service, S3Service s3Service,
+                S3Service s3Service,
                 EcsService ecsService, EcsJsonHandler ecsJsonHandler,
                 EventBridgeHandler eventBridgeHandler, SchedulerService schedulerService,
                 SchedulerController schedulerController,
@@ -508,7 +489,7 @@ public class AslExecutor {
                 CustomResourceLiveness customResourceLiveness,
                 Clock clock, Sleeper sleeper, Integer maxWaitSecondsOverride) {
         this(lambdaExecutor, new LambdaTargetResolver(functionStore, null), dynamoDb, dynamoDbJsonHandler,
-                sqsJsonHandler, snsJsonHandler, cloudFormationHandler, ec2Service, s3Service,
+                sqsJsonHandler, snsJsonHandler, s3Service,
                 ecsService, ecsJsonHandler, eventBridgeHandler, schedulerService,
                 schedulerController, null, objectMapper, jsonataEvaluator, sfnService, config,
                 vertx, customResourceLiveness, clock, sleeper, maxWaitSecondsOverride);
@@ -536,8 +517,7 @@ public class AslExecutor {
     AslExecutor(LambdaExecutorService lambdaExecutor, LambdaFunctionStore functionStore,
                 DynamoDbFacade dynamoDb, DynamoDbJsonHandler dynamoDbJsonHandler,
                 SqsJsonHandler sqsJsonHandler, SnsJsonHandler snsJsonHandler,
-                CloudFormationQueryHandler cloudFormationHandler,
-                Ec2Service ec2Service, S3Service s3Service,
+                S3Service s3Service,
                 EcsService ecsService, EcsJsonHandler ecsJsonHandler,
                 EventBridgeHandler eventBridgeHandler, SchedulerService schedulerService,
                 SchedulerController schedulerController,
@@ -545,7 +525,7 @@ public class AslExecutor {
                 Instance<StepFunctionsService> sfnService, EmulatorConfig config, Vertx vertx,
                 CustomResourceLiveness customResourceLiveness) {
         this(lambdaExecutor, new LambdaTargetResolver(functionStore, null), dynamoDb, dynamoDbJsonHandler,
-                sqsJsonHandler, snsJsonHandler, cloudFormationHandler, ec2Service, s3Service,
+                sqsJsonHandler, snsJsonHandler, s3Service,
                 ecsService, ecsJsonHandler, eventBridgeHandler, schedulerService,
                 schedulerController, null, objectMapper, jsonataEvaluator, sfnService, config,
                 vertx, customResourceLiveness);
@@ -1454,7 +1434,6 @@ public class AslExecutor {
                 NestedTaskCredentials.inAccount(sm, taskAccount),
                 redshiftDataHandler == null ? null : redshiftDataHandler.storedResourceArns(), ecsService,
                 taskToken != null, new TaskPermissions.ControlServices(
-                        cloudFormationHandler == null ? null : cloudFormationHandler.storedResourceArns(),
                         sdkManagementTaskInvoker == null ? null : sdkManagementTaskInvoker.secretsStoredResourceArns(),
                         sfnService == null || !sfnService.isResolvable() ? null : sfnService.get(),
                         schedulerService,
@@ -1830,18 +1809,6 @@ public class AslExecutor {
             return invokeSnsPublish(input, region, "Sns.");
         }
 
-        // AWS SDK service integration: CloudFormation (query protocol → JSON)
-        if (integration.isSdkService("cloudformation")) {
-            String action = integration.api();
-            String region = regionResolver.regionOf(sm.getStateMachineArn());
-            return invokeAwsSdkCloudFormation(action, input, region);
-        }
-
-        // AWS SDK service integration: EC2 DescribeRegions
-        if (integration.isSdk("ec2", "describeRegions")) {
-            return invokeAwsSdkEc2DescribeRegions(sm.getStateMachineArn());
-        }
-
         // S3 PutObject — optimized and aws-sdk integrations
         if (integration.is("s3", "putObject") || integration.isSdk("s3", "putObject")) {
             return invokeS3PutObject(input);
@@ -1976,47 +1943,6 @@ public class AslExecutor {
                 "Unsupported resource: " + resource);
     }
 
-    /** An {@code aws-sdk:cloudformation} task, which the handler answers without a request to Floci's endpoint. */
-    private JsonNode invokeAwsSdkCloudFormation(String action, JsonNode input, String region) {
-        MultivaluedMap<String, String> params = new MultivaluedHashMap<>();
-        flattenQueryParams(input, "", params);
-        Response answer;
-        try {
-            answer = cloudFormationHandler.handle(SdkModels.operationName(action), params, region);
-        } catch (AwsException e) {
-            answer = AwsQueryResponse.error(e.getErrorCode(), e.getMessage(), null, e.getHttpStatus());
-        } catch (Exception e) {
-            answer = AwsQueryResponse.error("InternalFailure", AwsErrorMessages.describe(e), null, 500);
-        }
-        try {
-            return SdkActionCaller.readXml("cloudformation", action, answer.getStatus(), (String) answer.getEntity());
-        } catch (AwsException e) {
-            throw SdkActionTaskInvoker.failure(e);
-        }
-    }
-
-    /**
-     * The regions of the partition the state machine lives in. The partition is read from its ARN,
-     * so a state machine in a region no partition publishes (allowed by
-     * {@code floci.partitions.allow-unknown-regions}) lists the regions of the partition its ARN
-     * was minted in.
-     */
-    private JsonNode invokeAwsSdkEc2DescribeRegions(String stateMachineArn) {
-        ObjectNode result = objectMapper.createObjectNode();
-        ArrayNode regions = objectMapper.createArrayNode();
-        AwsPartition partition = AwsPartitions.find(AwsArnUtils.parse(stateMachineArn).partition())
-                .orElseGet(() -> AwsPartitions.forRegionOrCommercial(regionResolver.regionOf(stateMachineArn)));
-        for (AwsPartition.Region name : ec2Service.describeRegions(partition, false)) {
-            ObjectNode region = objectMapper.createObjectNode();
-            region.put("RegionName", name.id());
-            region.put("Endpoint", partition.regionalHostname("ec2", name.id()));
-            region.put("OptInStatus", ec2Service.regionOptInStatus(name));
-            regions.add(region);
-        }
-        result.set("Regions", regions);
-        return result;
-    }
-
     private JsonNode invokeS3PutObject(JsonNode input) {
         String bucket = JsonNodes.asText(input.path("Bucket"), null);
         String key = JsonNodes.asText(input.path("Key"), null);
@@ -2041,29 +1967,6 @@ public class AslExecutor {
             return result;
         } catch (AwsException e) {
             throw new FailStateException("S3." + e.getErrorCode(), e.getMessage());
-        }
-    }
-
-    /** Flattens a JSON object into AWS Query parameters (lists → {@code key.member.N}). */
-    private void flattenQueryParams(JsonNode node, String prefix, MultivaluedMap<String, String> out) {
-        if (node == null || node.isNull() || node.isMissingNode()) {
-            return;
-        }
-        if (node.isObject()) {
-            Iterator<Map.Entry<String, JsonNode>> fields = node.properties().iterator();
-            while (fields.hasNext()) {
-                Map.Entry<String, JsonNode> entry = fields.next();
-                String key = prefix.isEmpty() ? entry.getKey() : prefix + "." + entry.getKey();
-                flattenQueryParams(entry.getValue(), key, out);
-            }
-        } else if (node.isArray()) {
-            int i = 1;
-            for (JsonNode item : node) {
-                flattenQueryParams(item, prefix + ".member." + i, out);
-                i++;
-            }
-        } else {
-            out.add(prefix, JsonNodes.asText(node));
         }
     }
 

@@ -72,7 +72,6 @@ record TaskPermissions(String deniedError, List<Permission> permissions, boolean
             Set.of("putItem", "getItem", "deleteItem", "updateItem", "scan");
     private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
     private static final String SCHEDULER_PREFIX = "Scheduler.";
-    private static final String CLOUDFORMATION_PREFIX = "CloudFormation.";
     private static final String HTTP_PREFIX = "States.Http.";
     private static final String SFN_SDK_PREFIX = "Sfn.";
     private static final String NESTED_PREFIX = "StepFunctions.";
@@ -101,8 +100,6 @@ record TaskPermissions(String deniedError, List<Permission> permissions, boolean
     /**
      * What finds the resources of a control task's request, reading only.
      *
-     * @param cloudFormation the stack or stack set a CloudFormation request names by its name, whose id CloudFormation
-     *                       minted; without it one is the ARN its format gives the name, its id open
      * @param secrets        the secret a Secrets Manager request names, random suffix included; without it a secret is
      *                       the ARN its format gives the name
      * @param states         the state machine or activity whose task a callback's token names; without it a token
@@ -112,8 +109,8 @@ record TaskPermissions(String deniedError, List<Permission> permissions, boolean
      * @param events         the secret an HTTP task's connection stores its credentials in; without it the secret's
      *                       permissions are not asked for
      */
-    record ControlServices(StoredResourceArns cloudFormation, StoredResourceArns secrets,
-                           StoredResourceArns states, StoredResourceArns scheduler, StoredResourceArns events) {
+    record ControlServices(StoredResourceArns secrets, StoredResourceArns states,
+                           StoredResourceArns scheduler, StoredResourceArns events) {
     }
 
     /**
@@ -200,7 +197,7 @@ record TaskPermissions(String deniedError, List<Permission> permissions, boolean
     static Optional<TaskPermissions> of(StatesIntegration integration, JsonNode input, StateMachine machine,
                                         StoredResourceArns redshiftData, StoredResourceArns ecs, boolean callback) {
         return of(integration, input, machine, redshiftData, ecs, callback,
-                new ControlServices(null, null, null, null, null));
+                new ControlServices(null, null, null, null));
     }
 
     /**
@@ -249,15 +246,8 @@ record TaskPermissions(String deniedError, List<Permission> permissions, boolean
         if (integration.isSdkService("scheduler") && SCHEDULER.contains(integration.api())) {
             return Optional.of(scheduler(integration.api(), input, machine, control.scheduler(), lookups));
         }
-        if (integration.isSdkService("cloudformation") && servedByCloudFormation(integration.api())) {
-            return Optional.of(cloudFormation(AslExecutor.capitalizeFirst(integration.api()), input, machine,
-                    control.cloudFormation(), lookups));
-        }
         if (integration.is("http", "invoke")) {
             return Optional.of(httpInvoke(input, machine, control.events()));
-        }
-        if (integration.isSdk("ec2", "describeRegions")) {
-            return Optional.of(ec2DescribeRegions(integration, input, machine));
         }
         if (integration.isSdkService("lambda") && SdkManagementTaskInvoker.supports(integration)) {
             return Optional.of(lambdaSdk(integration.api(), input, machine));
@@ -658,16 +648,6 @@ record TaskPermissions(String deniedError, List<Permission> permissions, boolean
     }
 
     /**
-     * {@code DescribeRegions}, checked as the vendored request resources check the same call made directly: it acts
-     * on no resource type, so on any resource.
-     */
-    private static TaskPermissions ec2DescribeRegions(StatesIntegration integration, JsonNode input,
-                                                      StateMachine machine) {
-        return accessDenied("Ec2.", requestPermissions(integration.service(),
-                AslExecutor.capitalizeFirst(integration.api()), input, machine, null));
-    }
-
-    /**
      * Whether {@link #calledAction} gives the resource of {@code integration} its action: an AWS SDK integration's,
      * or one the guide gives the one operation it calls, of an optimized integration, an {@code ItemReader} or a
      * {@code ResultWriter} ({@code arn:aws:states:::s3:listObjectsV2}).
@@ -808,32 +788,6 @@ record TaskPermissions(String deniedError, List<Permission> permissions, boolean
         }
         return accessDenied(SCHEDULER_PREFIX, requestChecks("scheduler:" + AslExecutor.capitalizeFirst(api), input,
                 machine, stored, lookups));
-    }
-
-    /**
-     * Every CloudFormation operation the vendored request resources read, which a direct request is checked as too;
-     * one the handler does not serve is then its own {@code UnknownAction}.
-     */
-    private static boolean servedByCloudFormation(String api) {
-        return RequestResources.reads("cloudformation:" + AslExecutor.capitalizeFirst(api));
-    }
-
-    /**
-     * The checks the same call made directly gets ({@link #requestChecks}), {@code stored} finding the stack or the
-     * stack set a name names; on any resource when the request names none, whatever its input is, as a direct request
-     * naming none is checked. The service role a stack operation names and a StackSet's administration role need
-     * {@code iam:PassRole}, and the tags a stack or stack set operation sends need {@code cloudformation:TagResource},
-     * the operation itself being checked with them, as they do made directly. An input that is no object names
-     * nothing, and is checked on any resource alone.
-     */
-    private static TaskPermissions cloudFormation(String operation, JsonNode input, StateMachine machine,
-                                                  StoredResourceArns stored, RequestLookups lookups) {
-        if (!input.isObject()) {
-            return accessDenied(CLOUDFORMATION_PREFIX, List.of(new Permission(
-                    IamAuthorizedActions.actionFor("cloudformation", operation), ANY_RESOURCE)));
-        }
-        return accessDenied(CLOUDFORMATION_PREFIX, requestChecks("cloudformation:" + operation, input, machine, stored,
-                lookups));
     }
 
     /**

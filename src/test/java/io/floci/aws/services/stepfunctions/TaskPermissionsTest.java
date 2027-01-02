@@ -20,18 +20,13 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
-import tools.jackson.databind.node.ObjectNode;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -316,7 +311,7 @@ class TaskPermissionsTest {
         orders.setTableName("orders");
         orders.setKeySchema(List.of(new KeySchemaElement("pk", "HASH")));
         return TaskPermissions.of(integration(tail), json(request), machine("aws"), null, null, false,
-                new TaskPermissions.ControlServices(null, null, null, null, null),
+                new TaskPermissions.ControlServices(null, null, null, null),
                 new TaskPermissions.RequestLookups(null, name -> "orders".equals(name) ? orders : null))
                 .orElseThrow().permissions();
     }
@@ -590,7 +585,7 @@ class TaskPermissionsTest {
 
         TaskPermissions.of(integration("elasticmapreduce:addStep"),
                 json("{\"ClusterId\":\"j-1\",\"Step\":{\"Name\":\"s\"}," + role + "}"), machine("aws"), null, null,
-                false, new TaskPermissions.ControlServices(null, null, null, null, null),
+                false, new TaskPermissions.ControlServices(null, null, null, null),
                 new TaskPermissions.RequestLookups(null, null, keys)).orElseThrow();
 
         assertEquals(List.of(json("{\"JobFlowId\":\"j-1\",\"Steps\":[{\"Name\":\"s\"}]," + role + "}")),
@@ -736,7 +731,7 @@ class TaskPermissionsTest {
                 TaskPermissions.of(integration(tail),
                         json("{\"TaskDefinition\":\"orders\",\"Overrides\":{\"TaskRoleArn\":"
                                 + "\"arn:aws:iam::111122223333:role/override\"}}"),
-                        machine("aws"), null, ecs(), false, new TaskPermissions.ControlServices(null, null, null, null, null),
+                        machine("aws"), null, ecs(), false, new TaskPermissions.ControlServices(null, null, null, null),
                         roles()).orElseThrow().permissions());
     }
 
@@ -745,7 +740,7 @@ class TaskPermissionsTest {
     void aRunTaskNamingNoDefinitionNeedsNoPassRole() throws Exception {
         assertEquals(List.of(), TaskPermissions.of(integration("ecs:runTask"),
                 json("{\"Overrides\":{\"TaskRoleArn\":\"override\"}}"), machine("aws"), null, ecs(), false,
-                new TaskPermissions.ControlServices(null, null, null, null, null), roles()).orElseThrow().permissions());
+                new TaskPermissions.ControlServices(null, null, null, null), roles()).orElseThrow().permissions());
     }
 
     @ParameterizedTest
@@ -758,30 +753,6 @@ class TaskPermissionsTest {
         assertEquals(new Permission("iam:PassRole", role, Map.of("iam:PassedToService",
                 List.of("scheduler.amazonaws.com"))), permissions.getLast());
         assertEquals(2, permissions.size());
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"createStack", "updateStack", "deleteStack", "createChangeSet", "continueUpdateRollback"})
-    void aStackOperationNeedsPassRoleOnTheServiceRoleItNames(String api) throws Exception {
-        String role = "arn:aws:iam::111122223333:role/deployer";
-        assertEquals(List.of(new Permission("iam:PassRole", role,
-                        Map.of("iam:PassedToService", List.of("cloudformation.amazonaws.com")))),
-                passedRoles(control("aws-sdk:cloudformation:" + api,
-                        "{\"StackName\":\"s\",\"ChangeSetName\":\"c\",\"RoleARN\":\"" + role + "\"}",
-                        stacks(), null, null, false)));
-    }
-
-    /** A self-managed StackSet naming no administration role passes the default one, as a direct create does. */
-    @ParameterizedTest
-    @CsvSource(delimiter = '|', value = {
-            "{\"StackSetName\":\"n\"}|arn:aws:iam::111122223333:role/AWSCloudFormationStackSetAdministrationRole",
-            "{\"StackSetName\":\"n\",\"AdministrationRoleARN\":\"arn:aws:iam::111122223333:role/admin\"}"
-                    + "|arn:aws:iam::111122223333:role/admin",
-            "{\"StackSetName\":\"n\",\"PermissionModel\":\"SERVICE_MANAGED\"}|"})
-    void aStackSetPassesItsAdministrationRole(String request, String role) throws Exception {
-        assertEquals(role == null ? List.of() : List.of(new Permission("iam:PassRole", role,
-                        Map.of("iam:PassedToService", List.of("cloudformation.amazonaws.com")))),
-                passedRoles(control("aws-sdk:cloudformation:createStackSet", request)));
     }
 
     /**
@@ -801,7 +772,7 @@ class TaskPermissionsTest {
                 TaskPermissions.of(integration(tail), json("""
                                 {"Name":"c","ServiceRole":"service","JobFlowRole":"cluster-profile",
                                  "AutoScalingRole":"arn:aws:iam::111122223333:role/scaling"}"""), machine("aws"), null,
-                        null, false, new TaskPermissions.ControlServices(null, null, null, null, null), roles())
+                        null, false, new TaskPermissions.ControlServices(null, null, null, null), roles())
                         .orElseThrow().permissions());
     }
 
@@ -828,7 +799,7 @@ class TaskPermissionsTest {
                         new Permission("ecs:TagResource", TASK_DEFINITION, tagged("ecs", "RunTask"))),
                 TaskPermissions.of(integration(tail),
                         json("{\"TaskDefinition\":\"orders\",\"Tags\":[{\"Key\":\"team\",\"Value\":\"data\"}]}"),
-                        machine("aws"), null, ecs(), false, new TaskPermissions.ControlServices(null, null, null, null, null),
+                        machine("aws"), null, ecs(), false, new TaskPermissions.ControlServices(null, null, null, null),
                         roles()).orElseThrow().permissions());
     }
 
@@ -856,7 +827,7 @@ class TaskPermissionsTest {
                 TaskPermissions.of(integration("ecs:runTask"),
                         json("{\"TaskDefinition\":\"orders\",\"Tags\":[{\"Key\":\"team\",\"Value\":\"data\"}]}"),
                         machine("aws"), null, ecs(), false,
-                        new TaskPermissions.ControlServices(null, null, null, null, null),
+                        new TaskPermissions.ControlServices(null, null, null, null),
                         new TaskPermissions.RequestLookups(roles().roles(), null, keys)).orElseThrow().permissions());
         assertEquals(Set.of("ecs:RunTask orders eu-west-1 " + ACCOUNT), Set.copyOf(asked));
     }
@@ -875,10 +846,10 @@ class TaskPermissionsTest {
     void propagatingTheDefinitionsTagsChecksOnlyTheTagsSent() throws Exception {
         String tagged = "{\"TaskDefinition\":\"orders\",\"Tags\":[{\"Key\":\"team\",\"Value\":\"data\"}]";
         assertEquals(TaskPermissions.of(integration("ecs:runTask"), json(tagged + "}"), machine("aws"), null, ecs(),
-                        false, new TaskPermissions.ControlServices(null, null, null, null, null), roles()).orElseThrow(),
+                        false, new TaskPermissions.ControlServices(null, null, null, null), roles()).orElseThrow(),
                 TaskPermissions.of(integration("ecs:runTask"),
                         json(tagged + ",\"PropagateTags\":\"TASK_DEFINITION\"}"), machine("aws"), null, ecs(), false,
-                        new TaskPermissions.ControlServices(null, null, null, null, null), roles()).orElseThrow());
+                        new TaskPermissions.ControlServices(null, null, null, null), roles()).orElseThrow());
     }
 
     /** A RunTask ECS answers needs nothing, whatever tags it sends. */
@@ -886,7 +857,7 @@ class TaskPermissionsTest {
     void aRunTaskNamingNoDefinitionNeedsNoTagResource() throws Exception {
         assertEquals(List.of(), TaskPermissions.of(integration("ecs:runTask"),
                 json("{\"Tags\":[{\"Key\":\"team\",\"Value\":\"data\"}]}"), machine("aws"), null, ecs(), false,
-                new TaskPermissions.ControlServices(null, null, null, null, null), roles()).orElseThrow().permissions());
+                new TaskPermissions.ControlServices(null, null, null, null), roles()).orElseThrow().permissions());
     }
 
     /**
@@ -901,57 +872,6 @@ class TaskPermissionsTest {
                 TaskPermissions.of(integration(tail),
                         json("{\"Name\":\"c\",\"Tags\":[{\"Key\":\"team\",\"Value\":\"data\"}]}"),
                         machine("aws")).orElseThrow().permissions());
-    }
-
-    /**
-     * The tags a stack or stack set operation sends need {@code cloudformation:TagResource}, with the operation as
-     * {@code cloudformation:CreateAction}, on the stack or stack set it acts on, or on the one it makes: the change set
-     * of a CreateChangeSet, and the stack of a CreateStack, its id open, as the request-resources table marks that stack
-     * made. The operation itself is checked with them, as the same request made directly is.
-     */
-    @ParameterizedTest
-    @CsvSource(delimiter = '|', value = {
-            "createStack|{\"StackName\":\"s\"}|stack/s/id|stack/s/*",
-            "updateStack|{\"StackName\":\"s\"}|stack/s/id|stack/s/id",
-            "createChangeSet|{\"StackName\":\"new\",\"ChangeSetName\":\"c\"}|stack/new/*|changeSet/c/*",
-            "updateStackSet|{\"StackSetName\":\"ss\"}|stackset/ss:id|stackset/ss:id"})
-    void tagsAStackOperationSendsNeedTagResource(String api, String request, String resource, String taggedResource)
-            throws Exception {
-        String operation = AslExecutor.capitalizeFirst(api);
-        String arn = "arn:aws:cloudformation:eu-west-1:" + ACCOUNT + ":" + resource;
-        String taggedArn = "arn:aws:cloudformation:eu-west-1:" + ACCOUNT + ":" + taggedResource;
-        ObjectNode tagged = (ObjectNode) json(request);
-        tagged.putArray("Tags").addObject().put("Key", "team").put("Value", "data");
-        List<Permission> permissions = control("aws-sdk:cloudformation:" + api, tagged.toString(), stacks(), null, null,
-                false).permissions();
-
-        assertEquals(new Permission("cloudformation:" + operation, arn, TAGGED), permissions.getFirst());
-        assertEquals(new Permission("cloudformation:TagResource", taggedArn, tagged("cloudformation", operation)),
-                permissions.getLast());
-        assertTrue(permissions.stream().noneMatch(permission -> permission.conditionKeys().isEmpty()
-                && permission.action().equals("cloudformation:" + operation)), permissions.toString());
-    }
-
-    /** A stack set created with tags tags the stack set it makes. */
-    @Test
-    void tagsAStackSetIsCreatedWithNeedTagResourceOnTheStackSet() throws Exception {
-        List<Permission> permissions = control("aws-sdk:cloudformation:createStackSet",
-                "{\"StackSetName\":\"n\",\"PermissionModel\":\"SERVICE_MANAGED\","
-                        + "\"Tags\":[{\"Key\":\"team\",\"Value\":\"data\"}]}").permissions();
-
-        assertEquals(List.of(new Permission("cloudformation:CreateStackSet", "*", TAGGED),
-                new Permission("cloudformation:TagResource",
-                        "arn:aws:cloudformation:eu-west-1:" + ACCOUNT + ":stackset/n:*",
-                        tagged("cloudformation", "CreateStackSet"))), permissions);
-    }
-
-    /** A stack operation sending no tags needs no tagging action. */
-    @ParameterizedTest
-    @ValueSource(strings = {"createStack", "updateStack", "createChangeSet"})
-    void aStackOperationSendingNoTagsNeedsNoTagResource(String api) throws Exception {
-        assertTrue(control("aws-sdk:cloudformation:" + api, "{\"StackName\":\"s\",\"Tags\":[]}", stacks(), null,
-                null, false).permissions().stream()
-                .noneMatch(permission -> permission.action().equals("cloudformation:TagResource")));
     }
 
     /** IAM's role {@code service}, under a path, and the profile holding {@code cluster}; ECS's roles of {@code orders}. */
@@ -976,23 +896,15 @@ class TaskPermissionsTest {
         return new TaskPermissions.RequestLookups(new PassedRoleLookups(iam, List.of(taskDefinitions)), null);
     }
 
-    private static List<Permission> passedRoles(TaskPermissions permissions) {
-        return permissions.permissions().stream().filter(permission -> "iam:PassRole".equals(permission.action()))
-                .toList();
-    }
 
-    private static final String STACK = "arn:aws:cloudformation:eu-west-1:" + ACCOUNT + ":stack/s/id";
-    private static final String STACK_SET = "arn:aws:cloudformation:eu-west-1:" + ACCOUNT + ":stackset/ss:id";
-
-    private static TaskPermissions control(String tail, String request, StoredResourceArns cloudFormation,
-                                           StoredResourceArns secrets, StoredResourceArns states,
-                                           boolean callback) throws Exception {
+    private static TaskPermissions control(String tail, String request, StoredResourceArns secrets,
+                                           StoredResourceArns states, boolean callback) throws Exception {
         return TaskPermissions.of(integration(tail), json(request), machine("aws"), null, null, callback,
-                new TaskPermissions.ControlServices(cloudFormation, secrets, states, schedules(), connections())).orElseThrow();
+                new TaskPermissions.ControlServices(secrets, states, schedules(), connections())).orElseThrow();
     }
 
     private static TaskPermissions control(String tail, String request) throws Exception {
-        return control(tail, request, null, null, null, false);
+        return control(tail, request, null, null, false);
     }
 
     /** Scheduler as IAM asks it: its default schedule group, the one a request naming none acts on. */
@@ -1042,25 +954,6 @@ class TaskPermissionsTest {
         };
     }
 
-    /** CloudFormation as IAM asks it: the stack {@code s} and the stack set {@code ss}, under the ids it minted. */
-    private static StoredResourceArns stacks() {
-        return new StoredResourceArns() {
-            @Override
-            public String namespace() {
-                return "cloudformation";
-            }
-
-            @Override
-            public Optional<String> find(String type, List<String> names, String region) {
-                return switch (type) {
-                    case "stack" -> names.equals(List.of("s")) ? Optional.of(STACK) : Optional.empty();
-                    case "stackset" -> names.equals(List.of("ss")) ? Optional.of(STACK_SET) : Optional.empty();
-                    default -> Optional.empty();
-                };
-            }
-        };
-    }
-
     @ParameterizedTest
     @CsvSource(delimiter = '|', value = {
             "createSchedule|{\"Name\":\"n\"}|scheduler:CreateSchedule|schedule/default/n",
@@ -1087,117 +980,7 @@ class TaskPermissionsTest {
             "aws-sdk:rdsdata:batchExecuteStatement", "http:get", "elasticmapreduce:describeCluster"})
     void anApiNoIntegrationServesIsNotChecked(String tail) throws Exception {
         assertEquals(Optional.empty(), TaskPermissions.of(integration(tail), json("{}"), machine("aws"), null, null, false,
-                new TaskPermissions.ControlServices(null, null, null, null, null)));
-    }
-
-    /** A new case in the handler has to name its resource type here, or it would run unchecked under enforcement. */
-    @Test
-    void everyActionTheCloudFormationHandlerServesIsChecked() throws Exception {
-        String handler = Files.readString(Path.of("src/main/java/io/floci/aws/services/cloudformation/"
-                + "CloudFormationQueryHandler.java"));
-        Matcher action = Pattern.compile("case \"([A-Za-z]+)\" -> ").matcher(handler);
-        int actions = 0;
-        while (action.find()) {
-            actions++;
-            String api = Character.toLowerCase(action.group(1).charAt(0)) + action.group(1).substring(1);
-            assertTrue(TaskPermissions.of(integration("aws-sdk:cloudformation:" + api), json("{}"), machine("aws"), null,
-                    null, false, new TaskPermissions.ControlServices(null, null, null, null, null)).isPresent(),
-                action.group(1));
-        }
-        assertEquals(37, actions);
-    }
-
-    /** An API the handler does not serve is checked as the direct request is, and the handler answers it. */
-    @Test
-    void aCloudFormationApiTheHandlerDoesNotServeIsCheckedAsTheTableGivesIt() throws Exception {
-        assertEquals(List.of(new Permission("cloudformation:DescribeTypeRegistration", "*")),
-                control("aws-sdk:cloudformation:describeTypeRegistration", "{}").permissions());
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"validateTemplate", "listStacks", "listExports", "describeOrganizationsAccess",
-            "activateOrganizationsAccess", "createStackSet", "listStackSets"})
-    void aCloudFormationActionWithNoResourceTypeIsOnAnyResource(String api) throws Exception {
-        assertEquals(new Permission("cloudformation:" + AslExecutor.capitalizeFirst(api), "*"),
-                control("aws-sdk:cloudformation:" + api, "{}").permissions().getFirst());
-        assertEquals(List.of(), passedRoles(control("aws-sdk:cloudformation:" + api,
-                "{\"PermissionModel\":\"SERVICE_MANAGED\"}")));
-    }
-
-    /** A task whose input is no object still needs its action, on any resource, as a direct request naming none. */
-    @ParameterizedTest
-    @CsvSource(delimiter = '|', value = {"listStacks|null", "listStacks|[]", "describeStacks|\"s\"",
-            "executeChangeSet|7"})
-    void aCloudFormationTaskWhoseInputIsNoObjectIsOnAnyResource(String api, String input) throws Exception {
-        assertEquals(List.of(new Permission("cloudformation:" + AslExecutor.capitalizeFirst(api), "*")),
-                control("aws-sdk:cloudformation:" + api, input).permissions());
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"updateStack", "deleteStack", "continueUpdateRollback", "updateTerminationProtection",
-            "createChangeSet", "describeChangeSet", "executeChangeSet", "deleteChangeSet", "listChangeSets",
-            "describeStackEvents", "describeStackResources", "listStackResources", "describeStackResource", "getTemplate",
-            "setStackPolicy", "getStackPolicy", "describeStacks", "getTemplateSummary", "createStack"})
-    void aCloudFormationStackActionIsOnTheStackAsCloudFormationHoldsIt(String api) throws Exception {
-        for (String named : List.of("s", STACK)) {
-            TaskPermissions permissions = control("aws-sdk:cloudformation:" + api,
-                    "{\"StackName\":\"" + named + "\"}", stacks(), null, null, false);
-            assertEquals("CloudFormation.AccessDeniedException", permissions.deniedError());
-            assertEquals(List.of(new Permission("cloudformation:" + AslExecutor.capitalizeFirst(api), STACK)),
-                    permissions.permissions(), named);
-        }
-    }
-
-    /** A stack CloudFormation does not hold, one a create makes among them, is its ARN with the id open. */
-    @ParameterizedTest
-    @ValueSource(strings = {"createStack", "createChangeSet", "updateStack", "deleteStack", "describeStacks",
-            "describeChangeSet", "getTemplateSummary"})
-    void aStackCloudFormationDoesNotHoldHasItsIdOpen(String api) throws Exception {
-        assertEquals(List.of(new Permission("cloudformation:" + AslExecutor.capitalizeFirst(api),
-                        "arn:aws:cloudformation:eu-west-1:" + ACCOUNT + ":stack/new/*")),
-                control("aws-sdk:cloudformation:" + api, "{\"StackName\":\"new\"}", stacks(), null, null, false)
-                        .permissions());
-    }
-
-    @Test
-    void aStackIdIsCheckedAsGiven() throws Exception {
-        String unknown = "arn:aws:cloudformation:eu-west-1:" + ACCOUNT + ":stack/none/id";
-        assertEquals(List.of(new Permission("cloudformation:CreateStack", unknown)),
-                control("aws-sdk:cloudformation:createStack", "{\"StackName\":\"" + unknown + "\"}", stacks(), null,
-                        null, false).permissions());
-    }
-
-    /**
-     * A request naming its stack by no {@code StackName}, a change set by its ARN alone or a physical resource id
-     * alone among them, is checked on any resource, as the direct request is: the vendored request resources fill
-     * the stack from {@code StackName} only.
-     */
-    @ParameterizedTest
-    @CsvSource(delimiter = '|', value = {
-            "describeStacks|{}",
-            "getTemplateSummary|{}",
-            "describeChangeSet|{\"ChangeSetName\":\"arn:aws:cloudformation:eu-west-1:000000000000:changeSet/c/1\"}",
-            "executeChangeSet|{\"ChangeSetName\":\"arn:aws:cloudformation:eu-west-1:000000000000:changeSet/c/1\"}",
-            "deleteChangeSet|{\"ChangeSetName\":\"c\"}",
-            "describeStackResources|{\"PhysicalResourceId\":\"r-1\"}",
-            "listStackResources|{\"PhysicalResourceId\":\"r-1\"}"})
-    void aRequestNamingNoStackIsOnAnyResource(String api, String request) throws Exception {
-        assertEquals(List.of(new Permission("cloudformation:" + AslExecutor.capitalizeFirst(api), "*")),
-                control("aws-sdk:cloudformation:" + api, request, stacks(), null, null, false).permissions());
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"describeStackSet", "updateStackSet", "deleteStackSet", "createStackInstances",
-            "listStackInstances", "describeStackInstance", "deleteStackInstances", "listStackSetOperations",
-            "describeStackSetOperation", "listStackSetAutoDeploymentTargets"})
-    void aStackSetActionIsOnTheStackSetAsCloudFormationHoldsIt(String api) throws Exception {
-        assertEquals(List.of(new Permission("cloudformation:" + AslExecutor.capitalizeFirst(api), STACK_SET)),
-                control("aws-sdk:cloudformation:" + api, "{\"StackSetName\":\"ss\"}", stacks(), null, null, false)
-                        .permissions());
-        assertEquals(List.of(new Permission("cloudformation:" + AslExecutor.capitalizeFirst(api),
-                        "arn:aws:cloudformation:eu-west-1:" + ACCOUNT + ":stackset/none:*")),
-                control("aws-sdk:cloudformation:" + api, "{\"StackSetName\":\"none\"}", stacks(), null, null, false)
-                        .permissions());
+                new TaskPermissions.ControlServices(null, null, null, null)));
     }
 
     @Test
@@ -1248,14 +1031,6 @@ class TaskPermissionsTest {
     }
 
     @Test
-    void describeRegionsIsOnAnyResource() throws Exception {
-        TaskPermissions permissions = control("aws-sdk:ec2:describeRegions", "{}");
-
-        assertEquals("Ec2.AccessDeniedException", permissions.deniedError());
-        assertEquals(List.of(new Permission("ec2:DescribeRegions", "*")), permissions.permissions());
-    }
-
-    @Test
     void lambdaMappingsAreCheckedAsTheServiceReferenceGivesThem() throws Exception {
         TaskPermissions list = control("aws-sdk:lambda:listEventSourceMappings", "{\"FunctionName\":\"f\"}");
         assertEquals("Lambda.AccessDeniedException", list.deniedError());
@@ -1288,21 +1063,21 @@ class TaskPermissionsTest {
             }
         };
 
-        TaskPermissions named = control("aws-sdk:secretsmanager:describeSecret", "{\"SecretId\":\"s\"}", null, secrets,
+        TaskPermissions named = control("aws-sdk:secretsmanager:describeSecret", "{\"SecretId\":\"s\"}", secrets,
                 null, false);
         assertEquals("SecretsManager.AccessDeniedException", named.deniedError());
         assertEquals(List.of(new Permission("secretsmanager:DescribeSecret", stored)), named.permissions());
         assertEquals(List.of(new Permission("secretsmanager:DescribeSecret", foreign),
                         new Permission("secretsmanager:DescribeSecret",
                                 "arn:aws:secretsmanager:eu-west-1:" + ACCOUNT + ":secret:o-AbCdEf")),
-                control("aws-sdk:secretsmanager:describeSecret", "{\"SecretId\":\"" + foreign + "\"}", null, secrets,
+                control("aws-sdk:secretsmanager:describeSecret", "{\"SecretId\":\"" + foreign + "\"}", secrets,
                         null, false).permissions());
         assertEquals(List.of(new Permission("secretsmanager:DescribeSecret",
                         "arn:aws:secretsmanager:eu-west-1:" + ACCOUNT + ":secret:none-??????")),
-                control("aws-sdk:secretsmanager:describeSecret", "{\"SecretId\":\"none\"}", null, secrets, null, false)
+                control("aws-sdk:secretsmanager:describeSecret", "{\"SecretId\":\"none\"}", secrets, null, false)
                         .permissions());
         assertEquals(List.of(),
-                control("aws-sdk:secretsmanager:describeSecret", "{}", null, secrets, null, false).permissions());
+                control("aws-sdk:secretsmanager:describeSecret", "{}", secrets, null, false).permissions());
     }
 
     @ParameterizedTest
@@ -1361,8 +1136,8 @@ class TaskPermissionsTest {
         };
 
         assertEquals(List.of(new Permission(action, activity)),
-                control("aws-sdk:sfn:" + api, "{\"TaskToken\":\"t-1\"}", null, null, states, false).permissions());
-        assertEquals(List.of(), control("aws-sdk:sfn:" + api, "{\"TaskToken\":\"gone\"}", null, null, states, false).permissions());
+                control("aws-sdk:sfn:" + api, "{\"TaskToken\":\"t-1\"}", null, states, false).permissions());
+        assertEquals(List.of(), control("aws-sdk:sfn:" + api, "{\"TaskToken\":\"gone\"}", null, states, false).permissions());
     }
 
     @Test
@@ -1456,14 +1231,14 @@ class TaskPermissionsTest {
 
     /** {@code executeTaskState} strips the suffix, so each of these arrives bare, with a token, and is mapped as itself. */
     @ParameterizedTest
-    @ValueSource(strings = {"aws-sdk:scheduler:createSchedule", "aws-sdk:cloudformation:listStacks", "http:invoke",
-            "aws-sdk:ec2:describeRegions", "aws-sdk:lambda:listEventSourceMappings",
+    @ValueSource(strings = {"aws-sdk:scheduler:createSchedule", "http:invoke",
+            "aws-sdk:lambda:listEventSourceMappings",
             "aws-sdk:secretsmanager:describeSecret", "aws-sdk:sfn:startExecution", "states:startExecution"})
     void aCallbackFormIsMappedAsTheBareForm(String tail) throws Exception {
         String request = "{\"Name\":\"n\",\"ApiEndpoint\":\"https://a.example/\",\"StateMachineArn\":"
                 + "\"arn:aws:states:eu-west-1:" + ACCOUNT + ":stateMachine:c\"}";
 
-        assertEquals(control(tail, request), control(tail, request, null, null, null, true));
+        assertEquals(control(tail, request), control(tail, request, null, null, true));
     }
 
     private static TaskPermissions ecsPermissions(String tail, String request, StoredResourceArns ecs) throws Exception {

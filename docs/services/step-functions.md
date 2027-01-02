@@ -1050,9 +1050,7 @@ type comes from the Service Authorization Reference:
 | Resource | Action | Resource evaluated | Refused with |
 |---|---|---|---|
 | `arn:aws:states:::aws-sdk:scheduler:createSchedule`, `updateSchedule`, `deleteSchedule` | `scheduler:CreateSchedule` and so on | As a direct request: `schedule/<GroupName>/<Name>`, Scheduler's `default` for a group left out | `Scheduler.AccessDeniedException` |
-| `arn:aws:states:::aws-sdk:cloudformation:<api>` | `cloudformation:<Action>` | See below | `CloudFormation.AccessDeniedException` |
 | `arn:aws:states:::http:invoke` | `states:InvokeHTTPEndpoint`, `events:RetrieveConnectionCredentials`, `secretsmanager:GetSecretValue`, `secretsmanager:DescribeSecret` | The state machine, the connection, the connection's secret | `States.Http.AccessDeniedException` |
-| `arn:aws:states:::aws-sdk:ec2:describeRegions` | `ec2:DescribeRegions` | `*` | `Ec2.AccessDeniedException` |
 | `arn:aws:states:::aws-sdk:lambda:listEventSourceMappings` | `lambda:ListEventSourceMappings` | `*` | `Lambda.AccessDeniedException` |
 | `arn:aws:states:::aws-sdk:lambda:updateEventSourceMapping` | `lambda:UpdateEventSourceMapping` | `event-source-mapping:<UUID>` | `Lambda.AccessDeniedException` |
 | `arn:aws:states:::aws-sdk:secretsmanager:describeSecret` | `secretsmanager:DescribeSecret` | As a direct `DescribeSecret`: the secret's stored ARN, suffix included, or `secret:<SecretId>-??????` for a name no secret goes by | `SecretsManager.AccessDeniedException` |
@@ -1061,26 +1059,8 @@ type comes from the Service Authorization Reference:
 | `arn:aws:states:::aws-sdk:sfn:describeMapRun` | `states:DescribeMapRun` | The Map Run | `Sfn.AccessDeniedException` |
 | `arn:aws:states:::states:startExecution`, with `.sync`, `.sync:2` or `.waitForTaskToken` | `states:StartExecution` | The child state machine | `StepFunctions.AccessDeniedException` |
 
-A CloudFormation action is evaluated as the same request made directly is, from the generated request resources:
-on the stack or stack set the request names, under the id CloudFormation holds for it, so a name and the id it
-stands for are one resource: `stack/<StackName>/<id>` and `stackset/<StackSetName>:<id>`. A stack or stack set
-CloudFormation does not hold has its id open, `stack/<StackName>/*` or `stackset/<StackSetName>:*`, and a stack
-id it does not hold is evaluated as given. A request naming its stack by no `StackName` (a change set by its ARN
-alone, a `describeStackResources` by `PhysicalResourceId` alone, a `describeStacks` or `getTemplateSummary` with
-none) is on `*`, as are `validateTemplate`, `listStacks`, `listExports`, `createStackSet`, `listStackSets`,
-`describeOrganizationsAccess` and `activateOrganizationsAccess`, which have no resource type. An API the handler
-does not serve is evaluated the same way, and the task then fails with `CloudFormation.CloudFormationException`.
-
-The roles and tags a Scheduler or CloudFormation API sends are checked from the same generated tables a direct
-request is. `createSchedule` and `updateSchedule` need `iam:PassRole` on their `Target`'s `RoleArn`, passed to
-`scheduler.amazonaws.com`. A stack operation needs it on the `RoleARN` it names, and `createStackSet` and
-`updateStackSet` on the administration role, the default `AWSCloudFormationStackSetAdministrationRole` of a
-self-managed StackSet naming none among them, each passed to `cloudformation.amazonaws.com`. The `Tags` of
-`createStack`, `updateStack`, `createChangeSet`, `createStackSet` and `updateStackSet` need
-`cloudformation:TagResource`, with `cloudformation:CreateAction` set to the operation, on the stack or stack set
-it acts on or the one it makes: the stack a `createStack` makes, `stack/<StackName>/*`, the stack set a
-`createStackSet` makes or the change set a `createChangeSet` makes. The operation
-itself is checked with each tag as `aws:RequestTag/<key>` and the keys as `aws:TagKeys`. A schedule takes no tags.
+`createSchedule` and `updateSchedule` need `iam:PassRole` on their `Target`'s `RoleArn`, passed to
+`scheduler.amazonaws.com`, as a direct request does.
 
 An HTTP Task needs what the Developer Guide lists: "Your state machine execution role must have the following
 permissions for an HTTP Task to call an HTTPS API", generated from the guide's list and its example policy, in that
@@ -1107,8 +1087,7 @@ token.
 A request naming nothing it can reach has only the role checks, and its service answers it: no `Name`, no
 `SecretId`, no `UUID`, no `ApiEndpoint`, a `StateMachineArn` or `MapRunArn` that is not one, or a token naming no
 task. A secret is evaluated as a direct `DescribeSecret` naming it is, from the generated request resources. An API
-Floci does not serve keeps its answer, whatever the role: it is "Unsupported", and the role is not checked, except a
-CloudFormation API, which is evaluated as above before the task fails with `CloudFormation.CloudFormationException`.
+Floci does not serve keeps its answer, whatever the role: it is "Unsupported", and the role is not checked.
 
 An activity task is not evaluated: the CDK's own task needs no permission for it, and the worker calling
 `GetActivityTask` is authorized by its own request. `Map`'s S3 calls are in
@@ -1209,10 +1188,10 @@ the wire and the task fails with `Sfn.StateMachineDoesNotExistException`.
 | `arn:aws:states:::aws-sdk:scheduler:deleteSchedule` | `{}` | `Scheduler.ResourceNotFoundException` |
 | `arn:aws:states:::aws-sdk:sns:publish` | `{MessageId}` | `Sns.NotFoundException` when the topic does not exist |
 
-Every other action of a service Floci has works in the same way, such as `aws-sdk:kms:describeKey`,
-`aws-sdk:lambda:invoke`, `aws-sdk:s3:getObject`, `aws-sdk:iam:getRole` or `aws-sdk:eventbridgev2:putEvents`. Floci sends
-the request to its own endpoint as the task's role, so the service answers it as it answers a client. An action of
-another service, or one that
+Every other action of a service Floci has works in the same way, such as `aws-sdk:cloudformation:describeStacks`,
+`aws-sdk:kms:describeKey`, `aws-sdk:lambda:invoke`, `aws-sdk:s3:getObject`, `aws-sdk:iam:getRole` or
+`aws-sdk:eventbridgev2:putEvents`. Floci sends the request to its own endpoint as the task's role, so the service answers
+it as it answers a client. An action of another service, or one that
 [Step Functions does not support](https://docs.aws.amazon.com/step-functions/latest/dg/supported-services-awssdk.html),
 fails with `Unsupported resource`.
 
@@ -1229,18 +1208,6 @@ fails with `Unsupported resource`.
   `/hostedzone/Z1D633PJN98FT9`.
 - With [IAM enforcement](iam.md#resource-based-policies) on, the execution role has to trust Step Functions, and the
   service decides what the task's role may do, as for a client's request.
-
-An `aws-sdk:cloudformation` task gives its result and names its errors in the same way, such as
-`CloudFormation.CloudFormationException` for a stack that does not exist. Floci runs it without a request to its own
-endpoint, so it differs in these points:
-
-- Its `Parameters` or `Arguments` are not checked against the API. A text member such as `TemplateBody` takes text
-  only, and `listStacks` takes `StackStatusFilter` where AWS takes `StackStatusFilters`.
-- The `TimeoutSeconds` of its task does not cut the call.
-- Step Functions checks the role itself, see [Control tasks](#control-tasks-under-iam-enforcement). A refused call is
-  `CloudFormation.AccessDeniedException` where AWS gives `CloudFormation.CloudFormationException`.
-- An action that CloudFormation does not have fails with `CloudFormation.CloudFormationException`, not with
-  `Unsupported resource`.
 
 Callback tokens are owned by the execution account and region. Foreign-account callbacks return
 `AccessDeniedException`; callbacks sent to another region and unknown tokens return `InvalidToken`.
