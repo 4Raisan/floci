@@ -115,6 +115,10 @@ class ApiGatewayDomainTlsServiceTest {
                 "endpointConfiguration", Map.of("types", List.of("PRIVATE"))));
 
         CustomDomain stored = service.getDomainName(REGION, name);
+        assertThrows(AwsException.class, () -> service.getDomainName(REGION, name, null));
+        assertThrows(AwsException.class, () -> service.listRoutingRules(REGION, name, null));
+        assertThrows(AwsException.class, () -> service.withMappingDomain(REGION, name, null,
+                () -> service.getBasePathMappings(REGION, name)));
         assertEquals("PRIVATE", stored.getEndpointConfigurationType());
         assertEquals(CERTIFICATE_ARN, stored.getCertificateArn());
         assertEquals("TLS_1_2", stored.getSecurityPolicy());

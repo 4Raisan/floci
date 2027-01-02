@@ -111,6 +111,7 @@ import java.util.StringJoiner;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -3915,12 +3916,13 @@ public class ApiGatewayService implements ResourceProvider, Resettable, PassedRo
     }
 
     public CustomDomain getDomainName(String region, String domainName) {
-        return getDomainName(region, domainName, null);
+        return domainStore.get(domainKey(region, domainName))
+                .orElseThrow(() -> ApiGatewayErrors.notFound("domain name"));
     }
 
     public CustomDomain getDomainName(String region, String domainName, String domainNameId) {
         return domainStore.get(domainKey(region, domainName))
-                .filter(domain -> domainNameId == null || domainNameId.equals(domain.getDomainNameId()))
+                .filter(domain -> Objects.equals(domainNameId, domain.getDomainNameId()))
                 .orElseThrow(() -> ApiGatewayErrors.notFound("domain name"));
     }
 
@@ -4084,7 +4086,9 @@ public class ApiGatewayService implements ResourceProvider, Resettable, PassedRo
 
     public CustomDomain getV2DomainName(String region, String domainName) {
         CustomDomain domain = getDomainName(region, domainName);
-        if (domain.getDomainNameId() != null) throw ApiGatewayErrors.notFound("domain name");
+        if (domain.getDomainNameId() != null) {
+            throw ApiGatewayErrors.notFound("domain name");
+        }
         return domain;
     }
 
@@ -4223,6 +4227,14 @@ public class ApiGatewayService implements ResourceProvider, Resettable, PassedRo
      */
     public static String canonicalBasePath(String basePath) {
         return basePath == null || basePath.isBlank() || "/".equals(basePath) ? "(none)" : basePath;
+    }
+
+    // Check the ID under the mapping lock so a recreated domain cannot be targeted.
+    <T> T withMappingDomain(String region, String domainName, String domainNameId, Supplier<T> operation) {
+        synchronized (domainNameLock) {
+            getDomainName(region, domainName, domainNameId);
+            return operation.get();
+        }
     }
 
     public BasePathMapping createBasePathMapping(String region, String domainName, Map<String, Object> request) {
@@ -4781,17 +4793,17 @@ public class ApiGatewayService implements ResourceProvider, Resettable, PassedRo
         }
     }
 
-    /**
-     * The restrictions AWS puts on an API mapping's domain: only a regional domain is reachable
-     * through the v2 API, and an HTTP API or a key with more than one level needs a domain on the
-     * TLS 1.2 security policy.
-     */
     private static void requireMappingMode(CustomDomain domain) {
         if ("ROUTING_RULE_ONLY".equals(domain.getRoutingMode())) {
             throw new AwsException("BadRequestException", "The domain's routing mode does not allow mappings", 400);
         }
     }
 
+    /**
+     * The restrictions AWS puts on an API mapping's domain: only a regional domain is reachable
+     * through the v2 API, and an HTTP API or a key with more than one level needs a domain on the
+     * TLS 1.2 security policy.
+     */
     private static void requireMappingAllowed(CustomDomain domain, String basePath, String apiType) {
         requireRegionalDomain(domain);
         requireMappingMode(domain);
@@ -5067,7 +5079,9 @@ public class ApiGatewayService implements ResourceProvider, Resettable, PassedRo
         if (!"BASE_PATH_MAPPING_ONLY".equals(domain.getRoutingMode())) {
             for (RoutingRule rule : domain.getRoutingRules()) {
                 DomainRouting.Match match = DomainRouting.match(rule, path, header);
-                if (match != null) return match;
+                if (match != null) {
+                    return match;
+                }
             }
             if ("ROUTING_RULE_ONLY".equals(domain.getRoutingMode())) {
                 throw new AwsException("ForbiddenException", "Forbidden", 403);

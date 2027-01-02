@@ -193,8 +193,8 @@ public class CloudControlJsonHandler {
         ObjectNode response = mapper.createObjectNode();
         response.put("TypeName", typeName);
         ArrayNode resources = response.putArray("ResourceDescriptions");
-        String domainArn = ApiGatewayRoutingRuleCfnProvisioner.TYPE.equals(typeName) && resourceModel != null
-                ? JsonNodes.asText(resourceModel.path("DomainNameArn"), null) : null;
+        String domainArn = ApiGatewayRoutingRuleCfnProvisioner.TYPE.equals(typeName)
+                ? required(resourceModel == null ? mapper.createObjectNode() : resourceModel, "DomainNameArn") : null;
         for (CloudControlService.ResourceDescription resource : service.listResources(region, accountId, typeName,
                 () -> authorizer.listingRefusal(typeName, resourceModel, roleArn, region, accountId))) {
             if (domainArn != null && !domainArn.equals(mapper.readTree(resource.properties())

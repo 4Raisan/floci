@@ -234,6 +234,7 @@ public class ApiGatewayV2DomainCfnProvisioner implements CfnResourceProvisioner 
         snapshot.put("certificateName", ApiGatewayService.v2CertificateName(domain));
         snapshot.put("endpointType", domain.getEndpointConfigurationType());
         snapshot.put("securityPolicy", domain.getSecurityPolicy());
+        snapshot.put("routingMode", domain.getRoutingMode().replace("BASE_PATH_MAPPING", "API_MAPPING"));
         ObjectNode tags = snapshot.putObject("tags");
         if (domain.getTags() != null) {
             domain.getTags().forEach(tags::put);
@@ -260,6 +261,7 @@ public class ApiGatewayV2DomainCfnProvisioner implements CfnResourceProvisioner 
         Map<String, Object> request = new LinkedHashMap<>();
         request.put("domainName", domainName);
         request.put("domainNameConfigurations", List.of(configuration));
+        putIfPresent(request, "routingMode", JsonNodes.asText(snapshot.path("routingMode"), null));
         CustomDomain restored = apiGatewayService.replaceV2DomainConfiguration(region, domainName, request);
         Map<String, String> tags = new LinkedHashMap<>();
         snapshot.path("tags").properties().iterator().forEachRemaining(tag -> tags.put(tag.getKey(), JsonNodes.asText(tag.getValue())));

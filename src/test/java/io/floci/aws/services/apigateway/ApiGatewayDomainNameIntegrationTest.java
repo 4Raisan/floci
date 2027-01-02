@@ -216,8 +216,12 @@ class ApiGatewayDomainNameIntegrationTest {
                 {"domainName":"%s","certificateArn":"%s","securityPolicy":"TLS_1_2","policy":"{}",
                  "endpointConfiguration":{"types":["PRIVATE"]}}
                 """.formatted(domain, CERTIFICATE_ARN));
+        String id = created.body("domainNameId", notNullValue()).extract().path("domainNameId");
         try {
-            String id = created.body("domainNameId", notNullValue()).extract().path("domainNameId");
+            given().get("/domainnames/" + domain).then().statusCode(404);
+            String mappings = "/domainnames/" + domain + "/basepathmappings";
+            given().get(mappings).then().statusCode(404);
+            given().queryParam("domainNameId", id).get(mappings).then().statusCode(200);
             String arn = "arn:aws:apigateway:us-east-1:000000000000:/domainnames/" + domain + "+" + id;
             created.body("domainNameArn", equalTo(arn));
             created.body("policy", equalTo("{}"));
@@ -232,7 +236,7 @@ class ApiGatewayDomainNameIntegrationTest {
                 .body("$", not(hasKey("regionalDomainName")))
                 .body("$", not(hasKey("distributionDomainName")));
         } finally {
-            deleteDomain(domain);
+            given().queryParam("domainNameId", id).delete("/domainnames/" + domain);
         }
     }
 

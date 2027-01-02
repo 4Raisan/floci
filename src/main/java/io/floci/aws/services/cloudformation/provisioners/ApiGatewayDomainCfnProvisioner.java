@@ -25,7 +25,7 @@ import java.util.Set;
  * of an empty base path.
  *
  * <p>{@code MutualTlsAuthentication}, {@code OwnershipVerificationCertificateArn},
- * {@code EndpointAccessMode}, {@code RoutingMode} and {@code EndpointConfiguration.IpAddressType}
+ * {@code EndpointAccessMode} and {@code EndpointConfiguration.IpAddressType}
  * are accepted and ignored: nothing in the emulator reads them. The other {@code AWS::ApiGateway::*}
  * types still live in the legacy switch.
  */
@@ -70,7 +70,7 @@ public class ApiGatewayDomainCfnProvisioner implements CfnResourceProvisioner {
 
     /** The template's view of a domain: the name, and everything that can change without a replacement. */
     private record DomainSpec(String endpointType, String certificateArn, String regionalCertificateArn,
-                              String securityPolicy, Map<String, String> tags) {
+                              String securityPolicy, String routingMode, Map<String, String> tags) {
     }
 
     private void provisionDomainName(StackResource r, JsonNode props, ProvisionContext ctx) {
@@ -82,6 +82,7 @@ public class ApiGatewayDomainCfnProvisioner implements CfnResourceProvisioner {
                 ctx.resolveOptional(props, "CertificateArn"),
                 ctx.resolveOptional(props, "RegionalCertificateArn"),
                 ctx.resolveOptional(props, "SecurityPolicy"),
+                ctx.resolveOptional(props, "RoutingMode"),
                 ctx.resolveTags(props, "Tags"));
 
         // DomainName is the schema's only createOnly property: a new name replaces the domain, and
@@ -128,6 +129,7 @@ public class ApiGatewayDomainCfnProvisioner implements CfnResourceProvisioner {
         putIfPresent(request, "certificateArn", spec.certificateArn());
         putIfPresent(request, "regionalCertificateArn", spec.regionalCertificateArn());
         putIfPresent(request, "securityPolicy", spec.securityPolicy());
+        putIfPresent(request, "routingMode", spec.routingMode());
         if (!spec.tags().isEmpty()) {
             request.put("tags", spec.tags());
         }
@@ -140,6 +142,8 @@ public class ApiGatewayDomainCfnProvisioner implements CfnResourceProvisioner {
         addReplace(operations, "/regionalCertificateArn",
                 existing.getRegionalCertificateArn(), desired.regionalCertificateArn());
         addReplace(operations, "/securityPolicy", existing.getSecurityPolicy(), desired.securityPolicy());
+        addReplace(operations, "/routingMode", existing.getRoutingMode(),
+                desired.routingMode() == null ? "BASE_PATH_MAPPING_ONLY" : desired.routingMode());
         if (desired.endpointType() != null
                 && !desired.endpointType().equals(existing.getEndpointConfigurationType())) {
             // The patch path names the type the domain has now; the value names the one it should get.

@@ -83,6 +83,7 @@ class ApiGatewayRoutingRuleIntegrationTest {
                         .put(RULES + "/" + ruleId).then().statusCode(200).body("routingRuleId", equalTo(ruleId));
                 given().header("Host", DOMAIN).header("X-Version", "beta-2").get("/shop/items")
                         .then().statusCode(200).body("target", equalTo("second"));
+                given().get(RULES).then().statusCode(404);
                 given().queryParam("domainNameId", "wrong").delete(RULES + "/" + winner).then().statusCode(404);
                 given().queryParam("domainNameId", id).delete(RULES + "/" + winner).then().statusCode(204);
                 given().queryParam("domainNameId", id).delete(RULES + "/" + ruleId).then().statusCode(204);

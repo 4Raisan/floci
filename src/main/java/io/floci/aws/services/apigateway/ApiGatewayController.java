@@ -1539,7 +1539,9 @@ public class ApiGatewayController {
                 Pagination.parseMaxResults(max, "maxResults", "BadRequestException"), token);
         ObjectNode root = objectMapper.createObjectNode();
         root.set("routingRules", objectMapper.valueToTree(page.items()));
-        if (page.nextToken() != null) root.put("nextToken", page.nextToken());
+        if (page.nextToken() != null) {
+            root.put("nextToken", page.nextToken());
+        }
         return Response.ok(root.toString()).build();
     }
 
@@ -1609,12 +1611,14 @@ public class ApiGatewayController {
 
     @POST
     @Path("/domainnames/{domainName}/basepathmappings")
-    public Response createBasePathMapping(@Context HttpHeaders headers, @PathParam("domainName") String domainName, String body) {
+    public Response createBasePathMapping(@Context HttpHeaders headers, @PathParam("domainName") String domainName,
+                                          @QueryParam("domainNameId") String domainNameId, String body) {
         String region = regionResolver.resolveRegion(headers);
         try {
             @SuppressWarnings("unchecked")
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
-            BasePathMapping mapping = service.createBasePathMapping(region, domainName, request);
+            BasePathMapping mapping = service.withMappingDomain(region, domainName, domainNameId,
+                    () -> service.createBasePathMapping(region, domainName, request));
             return Response.status(201).entity(toMappingNode(mapping).toString()).type(MediaType.APPLICATION_JSON).build();
         } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
@@ -1624,36 +1628,46 @@ public class ApiGatewayController {
     @GET
     @Path("/domainnames/{domainName}/basepathmappings")
     public Response getBasePathMappings(@Context HttpHeaders headers, @PathParam("domainName") String domainName,
+                                          @QueryParam("domainNameId") String domainNameId,
                                         @QueryParam("limit") String limit, @QueryParam("position") String position,
                                         @Context UriInfo uriInfo) {
         String region = regionResolver.resolveRegion(headers);
-        PaginatedResult<BasePathMapping> page = service.getBasePathMappingsPage(region, domainName, limit,
-                requestedPosition(position, uriInfo));
+        PaginatedResult<BasePathMapping> page = service.withMappingDomain(region, domainName, domainNameId,
+                () -> service.getBasePathMappingsPage(region, domainName, limit,
+                        requestedPosition(position, uriInfo)));
         return pageResponse(page, this::toMappingNode);
     }
 
     @GET
     @Path("/domainnames/{domainName}/basepathmappings/{basePath}")
-    public Response getBasePathMapping(@Context HttpHeaders headers, @PathParam("domainName") String domainName, @PathParam("basePath") String basePath) {
+    public Response getBasePathMapping(@Context HttpHeaders headers, @PathParam("domainName") String domainName,
+                                          @QueryParam("domainNameId") String domainNameId, @PathParam("basePath") String basePath) {
         String region = regionResolver.resolveRegion(headers);
-        return Response.ok(toMappingNode(service.getBasePathMapping(region, domainName, basePath)).toString()).type(MediaType.APPLICATION_JSON).build();
+        BasePathMapping mapping = service.withMappingDomain(region, domainName, domainNameId,
+                () -> service.getBasePathMapping(region, domainName, basePath));
+        return Response.ok(toMappingNode(mapping).toString()).type(MediaType.APPLICATION_JSON).build();
     }
 
     @PATCH
     @Path("/domainnames/{domainName}/basepathmappings/{basePath}")
-    public Response updateBasePathMapping(@Context HttpHeaders headers, @PathParam("domainName") String domainName, @PathParam("basePath") String basePath, String body) {
+    public Response updateBasePathMapping(@Context HttpHeaders headers, @PathParam("domainName") String domainName,
+                                          @QueryParam("domainNameId") String domainNameId, @PathParam("basePath") String basePath, String body) {
         String region = regionResolver.resolveRegion(headers);
         List<Map<String, String>> patchOperations = parsePatchOperations(body, "updateBasePathMappingInput");
-        BasePathMapping mapping = service.updateBasePathMapping(region, domainName, basePath, patchOperations);
+        BasePathMapping mapping = service.withMappingDomain(region, domainName, domainNameId,
+                () -> service.updateBasePathMapping(region, domainName, basePath, patchOperations));
         return Response.ok(toMappingNode(mapping).toString()).type(MediaType.APPLICATION_JSON).build();
     }
 
     @DELETE
     @Path("/domainnames/{domainName}/basepathmappings/{basePath}")
-    public Response deleteBasePathMapping(@Context HttpHeaders headers, @PathParam("domainName") String domainName, @PathParam("basePath") String basePath) {
+    public Response deleteBasePathMapping(@Context HttpHeaders headers, @PathParam("domainName") String domainName,
+                                          @QueryParam("domainNameId") String domainNameId, @PathParam("basePath") String basePath) {
         String region = regionResolver.resolveRegion(headers);
-        service.deleteBasePathMapping(region, domainName, basePath);
-        return Response.accepted().build();
+        return service.withMappingDomain(region, domainName, domainNameId, () -> {
+            service.deleteBasePathMapping(region, domainName, basePath);
+            return Response.accepted().build();
+        });
     }
 
     // ──────────────────────────── HTTP APIs (v2) ────────────────────────────
@@ -3017,8 +3031,12 @@ public class ApiGatewayController {
         ObjectNode node = objectMapper.createObjectNode();
         node.put("domainName", d.getDomainName());
         node.put("domainNameArn", service.domainNameArn(region, d));
-        if (d.getDomainNameId() != null) node.put("domainNameId", d.getDomainNameId());
-        if (d.getPolicy() != null) node.put("policy", d.getPolicy());
+        if (d.getDomainNameId() != null) {
+            node.put("domainNameId", d.getDomainNameId());
+        }
+        if (d.getPolicy() != null) {
+            node.put("policy", d.getPolicy());
+        }
         node.put("routingMode", d.getRoutingMode());
         node.put("domainNameStatus", d.getDomainNameStatus());
         node.put("endpointConfigurationType", d.getEndpointConfigurationType());

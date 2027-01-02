@@ -224,11 +224,13 @@ class ApiGatewayDomainCfnProvisionerTest {
         when(apiGateway.updateDomainName(eq(REGION), eq(DOMAIN), anyList())).thenReturn(patched);
         StackResource r = resource(DOMAIN_TYPE, DOMAIN);
 
-        provisioner.provision(r, domainProps(RENEWED_CERTIFICATE_ARN, "TLS_1_0"), ctx(DOMAIN));
+        provisioner.provision(r, domainProps(RENEWED_CERTIFICATE_ARN, "TLS_1_0")
+                .put("RoutingMode", "ROUTING_RULE_ONLY"), ctx(DOMAIN));
 
         verify(apiGateway).updateDomainName(REGION, DOMAIN, List.of(
                 replace("/regionalCertificateArn", RENEWED_CERTIFICATE_ARN),
-                replace("/securityPolicy", "TLS_1_0")));
+                replace("/securityPolicy", "TLS_1_0"),
+                replace("/routingMode", "ROUTING_RULE_ONLY")));
         verify(apiGateway, never()).createDomainName(any(), anyMap());
         verify(apiGateway, never()).deleteDomainName(any(), any());
         assertEquals(DOMAIN, r.getPhysicalId());

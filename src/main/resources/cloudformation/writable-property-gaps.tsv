@@ -7,7 +7,6 @@ AWS::ApiGateway::Deployment	DeploymentCanarySettings	accepted and ignored
 AWS::ApiGateway::DomainName	EndpointAccessMode	accepted and ignored, as the ApiGatewayDomainCfnProvisioner javadoc records
 AWS::ApiGateway::DomainName	MutualTlsAuthentication	accepted and ignored, as the ApiGatewayDomainCfnProvisioner javadoc records
 AWS::ApiGateway::DomainName	OwnershipVerificationCertificateArn	accepted and ignored, as the ApiGatewayDomainCfnProvisioner javadoc records
-AWS::ApiGateway::DomainName	RoutingMode	accepted and ignored, as the ApiGatewayDomainCfnProvisioner javadoc records
 AWS::ApiGateway::Method	AuthorizationScopes	accepted and ignored
 AWS::ApiGateway::RestApi	CloneFrom	accepted and ignored
 AWS::ApiGateway::RestApi	EndpointAccessMode	accepted and ignored

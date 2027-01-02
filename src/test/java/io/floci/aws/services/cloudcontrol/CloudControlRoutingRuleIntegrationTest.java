@@ -125,6 +125,8 @@ class CloudControlRoutingRuleIntegrationTest {
                     String updated = cloudControl("GetResource", request, null).statusCode(200).extract().asString();
                     assertEquals(300, MAPPER.readTree(MAPPER.readTree(updated)
                             .at("/ResourceDescription/Properties").stringValue()).path("Priority").intValue());
+                    cloudControl("ListResources", MAPPER.createObjectNode().put("TypeName", TYPE), null)
+                            .statusCode(400);
                     ObjectNode list = MAPPER.createObjectNode().put("TypeName", TYPE).put("ResourceModel",
                             MAPPER.createObjectNode().put("DomainNameArn", apiGateway.domainNameArn(REGION, domain))
                                     .toString());

@@ -406,7 +406,8 @@ verification certificates and endpoint access modes are accepted and ignored.
 
 Create a private domain with the REST API's `CreateDomainName`, endpoint type `PRIVATE`, an ACM
 `certificateArn` and `TLS_1_2`. The response includes a `domainNameId` and an account-qualified
-`domainNameArn` ending in `/domainnames/<name>+<id>`. Pass that ARN to
+`domainNameArn` ending in `/domainnames/<name>+<id>`. Include the ID when reading, updating, or deleting the
+private domain and when managing its mappings or routing rules. Pass the ARN to
 `CreateDomainNameAccessAssociation` with source type `VPCE` and a VPC endpoint ID. Floci serves
 the exact host while an association exists. It does not model VPC network isolation or verify which
 endpoint a local HTTP request traversed. Floci stores and returns the private domain's `policy`

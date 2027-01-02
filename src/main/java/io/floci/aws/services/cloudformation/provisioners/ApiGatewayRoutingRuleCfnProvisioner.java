@@ -163,20 +163,6 @@ public class ApiGatewayRoutingRuleCfnProvisioner implements CfnSnapshotUndo {
         return new Domain(match.group(1), match.group(2));
     }
 
-    /** Path members used by API Gateway's IAM resource resolver. */
-    public static Map<String, String> requestMembers(String region, String domainArn, String ruleArn) {
-        if (ruleArn != null) {
-            Address rule = address(region, ruleArn);
-            return Map.of("DomainName", domainKey(rule.domain()), "RoutingRuleId", rule.id());
-        }
-        return domainArn == null ? Map.of()
-                : Map.of("DomainName", domainKey(domainResource(apiGatewayArn(region, domainArn).resource())));
-    }
-
-    private static String domainKey(Domain domain) {
-        return domain.id() == null ? domain.name() : domain.name() + "+" + domain.id();
-    }
-
     private static Address address(String region, String ruleArn) {
         Matcher match = RULE_RESOURCE.matcher(apiGatewayArn(region, ruleArn).resource());
         if (!match.matches()) {

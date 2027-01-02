@@ -325,6 +325,7 @@ class ApiGatewayV2DomainCfnProvisionerTest {
     void domainInPlaceRollbackRestoresTheConfigurationAndTagsItHadBefore() {
         CustomDomain existing = regionalDomain(DOMAIN);
         existing.setRegionalCertificateName("before");
+        existing.setRoutingMode("ROUTING_RULE_THEN_BASE_PATH_MAPPING");
         when(apiGateway.getDomainName(REGION, DOMAIN)).thenReturn(existing);
         CustomDomain updated = regionalDomain(DOMAIN);
         updated.setTags(new LinkedHashMap<>(Map.of("stack", "my-stack", "team", "api")));
@@ -342,7 +343,8 @@ class ApiGatewayV2DomainCfnProvisionerTest {
         configuration.put("endpointType", "REGIONAL");
         configuration.put("securityPolicy", "TLS_1_2");
         verify(apiGateway).replaceV2DomainConfiguration(REGION, DOMAIN,
-                Map.of("domainName", DOMAIN, "domainNameConfigurations", List.of(configuration)));
+                Map.of("domainName", DOMAIN, "domainNameConfigurations", List.of(configuration),
+                        "routingMode", "ROUTING_RULE_THEN_API_MAPPING"));
         verify(apiGateway).untagDomainName(REGION, DOMAIN, List.of("team"));
         assertFalse(r.getAttributes().containsKey(DOMAIN_SNAPSHOT_ATTR));
     }

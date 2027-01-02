@@ -27,8 +27,12 @@ final class DomainRouting {
     private DomainRouting() {}
 
     static String mode(Object value, boolean v2) {
-        if ("ROUTING_RULE_ONLY".equals(value)) return "ROUTING_RULE_ONLY";
-        if ((v2 ? "API_MAPPING_ONLY" : "BASE_PATH_MAPPING_ONLY").equals(value)) return "BASE_PATH_MAPPING_ONLY";
+        if ("ROUTING_RULE_ONLY".equals(value)) {
+            return "ROUTING_RULE_ONLY";
+        }
+        if ((v2 ? "API_MAPPING_ONLY" : "BASE_PATH_MAPPING_ONLY").equals(value)) {
+            return "BASE_PATH_MAPPING_ONLY";
+        }
         if ((v2 ? "ROUTING_RULE_THEN_API_MAPPING" : "ROUTING_RULE_THEN_BASE_PATH_MAPPING").equals(value)) {
             return "ROUTING_RULE_THEN_BASE_PATH_MAPPING";
         }
@@ -55,7 +59,9 @@ final class DomainRouting {
         int headers = 0;
         for (Object item : conditions) {
             Map<?, ?> condition = object(item);
-            if (condition.size() != 1) throw invalid("Expected one condition type");
+            if (condition.size() != 1) {
+                throw invalid("Expected one condition type");
+            }
             if (condition.containsKey("matchBasePaths") && !hasPath) {
                 Object path = single(object(condition.get("matchBasePaths")).get("anyOf"));
                 if (!(path instanceof String base) || base.length() >= 128
@@ -79,12 +85,16 @@ final class DomainRouting {
     }
 
     private static Object single(Object value) {
-        if (value instanceof List<?> items && items.size() == 1) return items.getFirst();
+        if (value instanceof List<?> items && items.size() == 1) {
+            return items.getFirst();
+        }
         throw invalid("Expected exactly one entry");
     }
 
     private static Map<?, ?> object(Object value) {
-        if (value instanceof Map<?, ?> map) return map;
+        if (value instanceof Map<?, ?> map) {
+            return map;
+        }
         throw invalid("Expected a routing rule object");
     }
 
@@ -97,8 +107,12 @@ final class DomainRouting {
         if (name.length() >= 40 || !name.matches(TOKEN) || RESERVED.contains(lower)
                 || lower.startsWith("access-control-") || lower.startsWith("apigw-")
                 || lower.startsWith("x-amz-") || lower.startsWith("x-amzn-")) return false;
-        if (glob.isEmpty() || glob.length() >= 128) return false;
-        if (glob.equals("*")) return true;
+        if (glob.isEmpty() || glob.length() >= 128) {
+            return false;
+        }
+        if (glob.equals("*")) {
+            return true;
+        }
         int start = glob.startsWith("*") ? 1 : 0;
         int end = glob.endsWith("*") ? glob.length() - 1 : glob.length();
         return (start == 0 || end == glob.length() || glob.length() < 40) && glob.substring(start, end).matches(TOKEN);
@@ -111,11 +125,15 @@ final class DomainRouting {
         for (Condition condition : rule.conditions()) {
             if (condition.matchBasePaths() != null) {
                 base = condition.matchBasePaths().anyOf().getFirst();
-                if (!path.equals("/" + base) && !path.startsWith("/" + base + "/")) return null;
+                if (!path.equals("/" + base) && !path.startsWith("/" + base + "/")) {
+                    return null;
+                }
             } else {
                 Header test = condition.matchHeaders().anyOf().getFirst();
                 String value = header.apply(test.header());
-                if (value == null || !matches(value, test.valueGlob())) return null;
+                if (value == null || !matches(value, test.valueGlob())) {
+                    return null;
+                }
             }
         }
         InvokeApi target = rule.actions().getFirst().invokeApi();
@@ -127,7 +145,9 @@ final class DomainRouting {
     }
 
     private static boolean matches(String value, String glob) {
-        if (glob.equals("*")) return true;
+        if (glob.equals("*")) {
+            return true;
+        }
         if (glob.startsWith("*")) {
             return glob.endsWith("*") ? value.contains(glob.substring(1, glob.length() - 1))
                     : value.endsWith(glob.substring(1));
